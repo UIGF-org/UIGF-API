@@ -2,8 +2,13 @@ import httpx
 import io
 import json
 import os
+import re
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Mapping
 from base_logger import logger
 
 
@@ -34,15 +39,52 @@ SNAP_METADATA_ZIP_URL = "https://github.com/DGP-Studio/Snap.Metadata/archive/ref
 SNAP_METADATA_ZIP_PREFIX = "Snap.Metadata-main"  # Folder name inside the zip
 SNAP_METADATA_ITEM_FILES = ("Weapon.json", "BeyondItem.json")
 FETCH_TIMEOUT = httpx.Timeout(120.0, connect=15.0)
-FETCH_RETRIES = 3
-FETCH_RETRY_BACKOFF_SECONDS = 0.5
+FETCH_RETRIES = 5
+FETCH_RETRY_BACKOFF_SECONDS = 1.0
 FETCH_RETRY_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+
+STARRAIL_SOURCE_RAW_ROOT = "https://gitlab.com/Dimbreath/turnbasedgamedata/-/raw/"
+STARRAIL_SOURCE_BASE_URL = STARRAIL_SOURCE_RAW_ROOT + "main/"
+STARRAIL_SOURCE_COMMIT_URL = (
+    "https://gitlab.com/api/v4/projects/Dimbreath%2Fturnbasedgamedata/repository/commits/main"
+)
+STARRAIL_SOURCE_REPOSITORY = "Dimbreath/turnbasedgamedata"
+STARRAIL_LANGUAGES = ("CHS", "CHT", "DE", "EN", "ES", "FR", "ID", "JP", "KR", "PT", "RU", "TH", "VI")
+STARRAIL_LANGUAGE_CODES = tuple(language.lower() for language in STARRAIL_LANGUAGES)
+STARRAIL_TEXT_MAP_CHUNK_LIMIT = 32
+try:
+    STARRAIL_FETCH_WORKERS = max(1, min(int(os.getenv("STARRAIL_FETCH_WORKERS", "4")), 8))
+except (TypeError, ValueError):
+    STARRAIL_FETCH_WORKERS = 4
+MAX_LOCALIZED_TEXT_LENGTH = 255
+DEFAULT_FETCH_HEADERS = {
+    "Accept": "application/json",
+    "User-Agent": "UIGF-API-refresh/1.0",
+}
+
+
+class SourceDataError(ValueError):
+    """Raised when an upstream data source is unavailable or malformed."""
+
+
+@dataclass(frozen=True)
+class FetchResult:
+    """Validated localization data and the source revision used to build it."""
+
+    localization_dict: dict[int, dict[str, str]]
+    source_metadata: dict[str, Any]
+
+
+_MISSING_SOURCE_FILE = object()
 
 
 def _create_http_client(headers: dict[str, str] | None = None) -> httpx.Client:
     """Create the shared client used by each data-source refresh."""
+    request_headers = dict(DEFAULT_FETCH_HEADERS)
+    if headers:
+        request_headers.update(headers)
     return httpx.Client(
-        headers=headers,
+        headers=request_headers,
         timeout=FETCH_TIMEOUT,
         follow_redirects=True,
     )
@@ -55,7 +97,13 @@ def _get_with_retries(client: httpx.Client, url: str) -> httpx.Response:
             response = client.get(url)
             status_code = getattr(response, "status_code", 200)
             if status_code in FETCH_RETRY_STATUS_CODES and attempt < FETCH_RETRIES:
-                delay = FETCH_RETRY_BACKOFF_SECONDS * (2 ** (attempt - 1))
+                retry_after = None
+                try:
+                    retry_after = float(getattr(response, "headers", {}).get("Retry-After", ""))
+                except (AttributeError, TypeError, ValueError):
+                    pass
+                delay = retry_after or FETCH_RETRY_BACKOFF_SECONDS * (2 ** (attempt - 1))
+                delay = min(max(delay, FETCH_RETRY_BACKOFF_SECONDS), 30.0)
                 logger.warning(
                     "Transient HTTP %s from %s, retrying in %.1fs (%d/%d)",
                     status_code,
@@ -229,69 +277,208 @@ def fetch_genshin_impact_update():
     return resp
 
 
-def fetch_starrail_update():
-    target_host = "https://gitlab.com/Dimbreath/turnbasedgamedata/-/raw/main/"
-    avatar_config_file = "ExcelOutput/AvatarConfig.json"
-    weapon_config_file = "ExcelOutput/EquipmentConfig.json"
-    resp = {}
+def _positive_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool):
+        raise SourceDataError(f"{field_name} must be a positive integer")
+    if isinstance(value, int):
+        result = value
+    elif isinstance(value, str) and re.fullmatch(r"[0-9]+", value.strip()):
+        result = int(value.strip())
+    else:
+        raise SourceDataError(f"{field_name} must be a positive integer")
+    if result <= 0:
+        raise SourceDataError(f"{field_name} must be a positive integer")
+    return result
 
-    with _create_http_client() as client:
-        avatar_config_data = _get_json(client, target_host + avatar_config_file)
-        weapon_config_data = _get_json(client, target_host + weapon_config_file)
-        chs_dict = _get_json(client, target_host + "TextMap/TextMapCHS.json")
-        cht_dict = _get_json(client, target_host + "TextMap/TextMapCHT.json")
-        de_dict = _get_json(client, target_host + "TextMap/TextMapDE.json")
-        en_dict = _get_json(client, target_host + "TextMap/TextMapEN.json")
-        es_dict = _get_json(client, target_host + "TextMap/TextMapES.json")
-        fr_dict = _get_json(client, target_host + "TextMap/TextMapFR.json")
-        id_dict = _get_json(client, target_host + "TextMap/TextMapID.json")
-        jp_dict = _get_json(client, target_host + "TextMap/TextMapJP.json")
-        kr_dict = _get_json(client, target_host + "TextMap/TextMapKR.json")
-        pt_dict = _get_json(client, target_host + "TextMap/TextMapPT.json")
-        ru_dict = _get_json(client, target_host + "TextMap/TextMapRU.json")
-        th_dict = _get_json(client, target_host + "TextMap/TextMapTH.json")
-        vi_dict = _get_json(client, target_host + "TextMap/TextMapVI.json")
-    dict_list = [chs_dict, cht_dict, de_dict, en_dict, es_dict, fr_dict, id_dict,
-                 jp_dict, kr_dict, pt_dict, ru_dict, th_dict, vi_dict]
-    item_list = avatar_config_data + weapon_config_data
 
+def _validate_starrail_config(payload: Any, id_field: str, name_field: str) -> list[tuple[int, str]]:
+    if not isinstance(payload, list) or not payload:
+        raise SourceDataError(f"Star Rail {id_field} payload must be a non-empty list")
+
+    items: list[tuple[int, str]] = []
+    seen_ids: set[int] = set()
+    for index, item in enumerate(payload):
+        if not isinstance(item, Mapping):
+            raise SourceDataError(f"Star Rail {id_field}[{index}] must be an object")
+        item_id = _positive_int(item.get(id_field), f"{id_field}[{index}].{id_field}")
+        if item_id in seen_ids:
+            raise SourceDataError(f"Duplicate Star Rail item ID {item_id}")
+        name_data = item.get(name_field)
+        if not isinstance(name_data, Mapping):
+            raise SourceDataError(f"{id_field}[{index}].{name_field} must be an object")
+        name_hash = _positive_int(name_data.get("Hash"), f"{id_field}[{index}].{name_field}.Hash")
+        seen_ids.add(item_id)
+        items.append((item_id, str(name_hash)))
+    return items
+
+
+def _validate_text_map(
+    payload: Any,
+    language: str,
+    required_hashes: set[str] | None = None,
+) -> Mapping[str, Any]:
+    if not isinstance(payload, Mapping) or not payload:
+        raise SourceDataError(f"Star Rail TextMap {language} must be a non-empty object")
+    keys_to_validate = required_hashes if required_hashes is not None else payload.keys()
+    for key in keys_to_validate:
+        if key in payload and not isinstance(payload[key], str):
+            raise SourceDataError(f"Star Rail TextMap {language} contains a non-string field")
+    return payload
+
+
+def _get_json_or_missing(client: httpx.Client, url: str):
     try:
-        for file in os.listdir("dict/starrail"):
-            os.remove("dict/starrail/" + file)
-    except FileNotFoundError:
-        pass
+        response = _get_with_retries(client, url)
+    except httpx.HTTPStatusError as exc:
+        if exc.response is not None and exc.response.status_code == 404:
+            return _MISSING_SOURCE_FILE
+        raise
+    payload = response.json()
+    if payload is None:
+        raise SourceDataError(f"Source returned JSON null for {url}")
+    return payload
 
-    for item in item_list:
-        if "AvatarID" in item:
-            this_name_hash_id = str(item["AvatarName"]["Hash"])
-            this_item_id = int(item["AvatarID"])
-        elif "EquipmentID" in item:
-            this_name_hash_id = str(item["EquipmentName"]["Hash"])
-            this_item_id = int(item["EquipmentID"])
-        else:
-            raise ValueError(f"Unknown item type: {item}")
 
-        name_list = [
-            lang_dict[this_name_hash_id] if this_name_hash_id in lang_dict.keys() else "" for
-            lang_dict in dict_list
-        ]
-        lang_dict = {
-            "chs": name_list[0],
-            "cht": name_list[1],
-            "de": name_list[2],
-            "en": name_list[3],
-            "es": name_list[4],
-            "fr": name_list[5],
-            "id": name_list[6],
-            "jp": name_list[7],
-            "kr": name_list[8],
-            "pt": name_list[9],
-            "ru": name_list[10],
-            "th": name_list[11],
-            "vi": name_list[12]
+def _fetch_starrail_text_map(
+    client: httpx.Client,
+    language: str,
+    required_hashes: set[str],
+    source_base_url: str,
+) -> tuple[dict[str, str], list[str]]:
+    """Fetch one language, handling Dimbreath's split TextMap files."""
+    base_path = f"TextMap/TextMap{language}"
+    canonical_url = source_base_url + f"{base_path}.json"
+    payload = _get_json_or_missing(client, canonical_url)
+    used_files: list[str] = []
+
+    if payload is not _MISSING_SOURCE_FILE:
+        text_map = _validate_text_map(payload, language, required_hashes)
+        used_files.append(canonical_url)
+    else:
+        merged: dict[str, str] = {}
+        for chunk_index in range(STARRAIL_TEXT_MAP_CHUNK_LIMIT):
+            chunk_url = source_base_url + f"{base_path}_{chunk_index}.json"
+            chunk_payload = _get_json_or_missing(client, chunk_url)
+            if chunk_payload is _MISSING_SOURCE_FILE:
+                if chunk_index == 0:
+                    raise SourceDataError(f"No TextMap file found for {language}")
+                break
+            chunk = _validate_text_map(chunk_payload, f"{language}_{chunk_index}", required_hashes)
+            for key, value in chunk.items():
+                if key in merged and merged[key] != value:
+                    raise SourceDataError(f"Conflicting TextMap value for {language}:{key}")
+                merged[key] = value
+            used_files.append(chunk_url)
+        text_map = merged
+
+    selected = {key: text_map[key] for key in required_hashes if key in text_map}
+    if not selected:
+        raise SourceDataError(f"TextMap {language} has no item names for the configured items")
+    return selected, used_files
+
+
+def _fetch_starrail_revision(client: httpx.Client) -> dict[str, Any]:
+    revision = _get_json(client, STARRAIL_SOURCE_COMMIT_URL)
+    if not isinstance(revision, Mapping):
+        raise SourceDataError("Dimbreath commit response must be an object")
+    commit_id = revision.get("id")
+    short_id = revision.get("short_id")
+    title = revision.get("title")
+    committed_date = revision.get("committed_date")
+    web_url = revision.get("web_url")
+    if not all(isinstance(value, str) and value for value in (commit_id, short_id, title, committed_date)):
+        raise SourceDataError("Dimbreath commit response is missing revision fields")
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", commit_id):
+        raise SourceDataError("Dimbreath commit response contains an invalid revision")
+    return {
+        "repository": STARRAIL_SOURCE_REPOSITORY,
+        "ref": "main",
+        "revision": commit_id,
+        "short_revision": short_id,
+        "title": title,
+        "committed_at": committed_date,
+        "web_url": web_url if isinstance(web_url, str) else "",
+    }
+
+
+def _build_starrail_localization(
+    item_specs: list[tuple[int, str]],
+    language_maps: Mapping[str, Mapping[str, str]],
+) -> dict[int, dict[str, str]]:
+    localization: dict[int, dict[str, str]] = {}
+    for item_id, name_hash in item_specs:
+        translations = {
+            language.lower(): language_maps[language].get(name_hash, "")
+            for language in STARRAIL_LANGUAGES
         }
-        resp[this_item_id] = lang_dict
-    return resp
+        if not translations["chs"] or not translations["en"]:
+            raise SourceDataError(f"Missing CHS or EN name for Star Rail item {item_id}")
+        if any(len(value) > MAX_LOCALIZED_TEXT_LENGTH for value in translations.values()):
+            raise SourceDataError(f"Localized name is too long for Star Rail item {item_id}")
+        localization[item_id] = translations
+    if len(localization) != len(item_specs):
+        raise SourceDataError("Star Rail localization payload contains duplicate item IDs")
+    return localization
+
+
+def fetch_starrail_update_with_metadata() -> FetchResult:
+    """Fetch and validate Dimbreath data without touching local dictionaries."""
+    with _create_http_client() as client:
+        # Keep the small control requests sequential. GitLab applies shared
+        # rate limits to the raw and API endpoints, while the TextMaps below
+        # benefit from bounded parallelism.
+        source_metadata = _fetch_starrail_revision(client)
+        source_base_url = STARRAIL_SOURCE_RAW_ROOT + f"{source_metadata['revision']}/"
+        avatar_config = _get_json(client, source_base_url + "ExcelOutput/AvatarConfig.json")
+        equipment_config = _get_json(client, source_base_url + "ExcelOutput/EquipmentConfig.json")
+
+        avatar_items = _validate_starrail_config(avatar_config, "AvatarID", "AvatarName")
+        equipment_items = _validate_starrail_config(equipment_config, "EquipmentID", "EquipmentName")
+        item_specs = avatar_items + equipment_items
+        item_ids = [item_id for item_id, _ in item_specs]
+        if len(item_ids) != len(set(item_ids)):
+            raise SourceDataError("Star Rail AvatarID and EquipmentID values overlap")
+        required_hashes = {name_hash for _, name_hash in item_specs}
+
+        language_maps: dict[str, Mapping[str, str]] = {}
+        source_files: dict[str, list[str]] = {}
+        with ThreadPoolExecutor(max_workers=STARRAIL_FETCH_WORKERS) as executor:
+            futures = {
+                language: executor.submit(
+                    _fetch_starrail_text_map,
+                    client,
+                    language,
+                    required_hashes,
+                    source_base_url,
+                )
+                for language in STARRAIL_LANGUAGES
+            }
+            for language in STARRAIL_LANGUAGES:
+                language_map, files = futures[language].result()
+                language_maps[language] = language_map
+                source_files[language.lower()] = files
+
+    localization = _build_starrail_localization(item_specs, language_maps)
+    source_metadata.update(
+        {
+            "schema_version": 1,
+            "source_url": source_base_url,
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "item_count": len(localization),
+            "languages": list(STARRAIL_LANGUAGE_CODES),
+            "files": {
+                "avatar_config": source_base_url + "ExcelOutput/AvatarConfig.json",
+                "equipment_config": source_base_url + "ExcelOutput/EquipmentConfig.json",
+                "text_maps": source_files,
+            },
+        }
+    )
+    return FetchResult(localization, source_metadata)
+
+
+def fetch_starrail_update() -> dict[int, dict[str, str]]:
+    """Backward-compatible wrapper returning only localization data."""
+    return fetch_starrail_update_with_metadata().localization_dict
 
 
 def fetch_zzz_update():
@@ -350,12 +537,6 @@ def fetch_zzz_update():
                  jp_dict, kr_dict, pt_dict, ru_dict, th_dict, vi_dict]
     item_list = avatar_config_data + weapon_config_data
     logger.info(f"Successfully fetched {len(item_list)} items from zzz")
-
-    try:
-        for file in os.listdir("dict/zzz"):
-            os.remove("dict/zzz/" + file)
-    except FileNotFoundError:
-        pass
 
     for item in item_list:
         this_name_hash_id = item[name_hash_id]

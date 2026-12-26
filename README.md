@@ -19,6 +19,8 @@ Translation API for UIGF-Org, to provide fundamental i18n data for software usin
 
 - Configure Redis with `REDIS_MAX_CONNECTIONS`, `REDIS_SOCKET_CONNECT_TIMEOUT`, and `REDIS_SOCKET_TIMEOUT`. Redis cache keys use a per-game generation and old-generation keys are ignored after a refresh.
 - The Compose deployment uses a Redis 8 image so persistent volumes created by the previous `redis:latest` deployment remain readable. Back up the Redis volume before changing the Redis major version.
+- Star Rail refreshes use the public [Dimbreath TurnBasedGameData](https://gitlab.com/Dimbreath/turnbasedgamedata) source. The refresh validates IDs, name hashes, localized text, and the source commit before publishing a new dictionary set. If fetching, validation, database insertion, or publication fails, the previous dictionary set is restored.
+- Star Rail source metadata is available at `GET /source/starrail`. It records the upstream commit, fetched time, item count, languages, and the exact source files used. `STARRAIL_FETCH_WORKERS` controls bounded TextMap download parallelism and defaults to `4`.
 
 ## Live Version
 UIGF-API is currently running on [https://api.uigf.org](https://api.uigf.org) and accelerated by [Cloudflare](https://www.cloudflare.com/)

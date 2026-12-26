@@ -2,6 +2,8 @@
 import os
 import json
 import hashlib
+import shutil
+import uuid
 from contextlib import asynccontextmanager
 from collections import OrderedDict
 from tempfile import NamedTemporaryFile
@@ -42,8 +44,9 @@ from db import crud, models
 from db.mysql_db import SessionLocal
 from db.schemas import TranslateRequest, TranslateResponse
 from fetcher import (
+    FetchResult,
     fetch_genshin_impact_update,
-    fetch_starrail_update,
+    fetch_starrail_update_with_metadata,
     fetch_zzz_update,
 )
 
@@ -407,11 +410,11 @@ def identify_item_in_i18n(game: str, word: str, db: Session = Depends(get_db)):
     if game_id is None:
         raise HTTPException(status_code=404, detail="Game not supported")
 
-    or_clauses = [
-        (col := crud.get_lang_column(lang_code)) == word
-        for lang_code in CORE_LANGUAGES
-        if (col := crud.get_lang_column(lang_code)) is not None
-    ]
+    or_clauses = []
+    for lang_code in CORE_LANGUAGES:
+        column = crud.get_lang_column(lang_code)
+        if column is not None:
+            or_clauses.append(column == word)
     if not or_clauses:
         raise HTTPException(status_code=500, detail="No valid language columns found")
 
@@ -497,27 +500,155 @@ def _build_language_dict(lang: str, localization_dict: dict) -> dict:
     }
 
 
-def _write_json_atomically(file_path: str, payload: dict):
+def _json_bytes(payload: dict) -> bytes:
+    return json.dumps(payload, indent=4, ensure_ascii=False).encode("utf-8")
+
+
+def _write_bytes_atomically(file_path: str, payload: bytes):
     directory = os.path.dirname(file_path)
     os.makedirs(directory, exist_ok=True)
     temporary_path = None
     try:
         with NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
+                mode="wb",
                 dir=directory,
                 prefix=".dictionary.",
                 suffix=".tmp",
                 delete=False,
         ) as f:
             temporary_path = f.name
-            json.dump(payload, f, indent=4, ensure_ascii=False)
+            f.write(payload)
             f.flush()
             os.fsync(f.fileno())
         os.replace(temporary_path, file_path)
     finally:
         if temporary_path and os.path.exists(temporary_path):
             os.remove(temporary_path)
+
+
+def _write_json_atomically(file_path: str, payload: dict):
+    _write_bytes_atomically(file_path, _json_bytes(payload))
+
+
+def _validate_localization_payload(localization_dict: dict, *, require_name: bool = True) -> None:
+    if not isinstance(localization_dict, dict) or not localization_dict:
+        raise ValueError("Fetched localization data must be a non-empty object")
+    for item_id, translations in localization_dict.items():
+        if not isinstance(item_id, int) or item_id <= 0:
+            raise ValueError(f"Invalid item ID in fetched localization data: {item_id!r}")
+        if not isinstance(translations, dict):
+            raise ValueError(f"Invalid translations for item {item_id}")
+        if require_name and not any(translations.get(language, "") for language in CORE_LANGUAGES):
+            raise ValueError(f"Item {item_id} has no localized name")
+        for language in CORE_LANGUAGES:
+            text = translations.get(language, "")
+            if not isinstance(text, str) or len(text) > 255:
+                raise ValueError(f"Invalid {language} text for item {item_id}")
+
+
+def _filter_unnamed_localization(localization_dict: dict) -> dict:
+    return {
+        item_id: translations
+        for item_id, translations in localization_dict.items()
+        if any(translations.get(language, "") for language in CORE_LANGUAGES)
+    }
+
+
+def _build_refresh_artifacts(
+    game: str,
+    language_dicts: dict[str, dict],
+    all_dict: dict[str, dict],
+    source_metadata: dict | None = None,
+) -> tuple[dict[str, bytes], dict[str, str]]:
+    """Build every refresh file in memory before replacing any live file."""
+    payloads = {
+        **{f"{language}.json": payload for language, payload in language_dicts.items()},
+        "all.json": all_dict,
+    }
+    artifacts = {name: _json_bytes(payload) for name, payload in payloads.items()}
+    checksums = {
+        name[:-5]: hashlib.md5(payload).hexdigest()
+        for name, payload in artifacts.items()
+    }
+    artifacts["md5.json"] = _json_bytes(checksums)
+    if source_metadata is not None:
+        artifacts["source.json"] = _json_bytes(source_metadata)
+    return artifacts, checksums
+
+
+def _restore_published_artifacts(
+    targets: set[str], backups: dict[str, str | None]
+) -> None:
+    restored_targets: set[str] = set()
+    for target in targets:
+        backup = backups.get(target)
+        if backup and os.path.exists(backup):
+            if os.path.exists(target):
+                os.remove(target)
+            os.replace(backup, target)
+            restored_targets.add(target)
+        elif os.path.exists(target):
+            os.remove(target)
+    for target, backup in backups.items():
+        if target not in restored_targets and backup and os.path.exists(backup):
+            if os.path.exists(target):
+                os.remove(target)
+            os.replace(backup, target)
+
+
+def _publish_artifacts(game: str, artifacts: dict[str, bytes]) -> dict[str, str | None]:
+    """Publish a complete dictionary set and return rollback backups."""
+    directory = os.path.join("dict", game)
+    os.makedirs(directory, exist_ok=True)
+    transaction_id = uuid.uuid4().hex
+    staged: dict[str, str] = {}
+    backups: dict[str, str | None] = {}
+    published: set[str] = set()
+    try:
+        for name, payload in artifacts.items():
+            staged_path = os.path.join(directory, f".{transaction_id}.{name}.tmp")
+            staged[name] = staged_path
+            with open(staged_path, "wb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+
+        for name in artifacts:
+            target = os.path.join(directory, name)
+            backup = f"{target}.{transaction_id}.bak" if os.path.exists(target) else None
+            if backup:
+                shutil.copy2(target, backup)
+            backups[target] = backup
+            os.replace(staged[name], target)
+            published.add(target)
+        return backups
+    except Exception:
+        _restore_published_artifacts(published, backups)
+        raise
+    finally:
+        for staged_path in staged.values():
+            if os.path.exists(staged_path):
+                os.remove(staged_path)
+
+
+def _finalize_artifacts(backups: dict[str, str | None]) -> None:
+    for backup in backups.values():
+        if backup and os.path.exists(backup):
+            try:
+                os.remove(backup)
+            except OSError:
+                logger.exception("Failed to remove refresh backup %s", backup)
+
+
+# ---------- source metadata ------------------------------------------
+@app.get("/source/{game}", tags=["source"])
+def source_metadata(game: str):
+    if get_game_id_by_name(game) is None:
+        raise HTTPException(status_code=403, detail="Game not supported")
+    file_path = os.path.join("dict", game, "source.json")
+    if not os.path.exists(file_path):
+        raise HTTPException(status_code=404, detail="Source metadata not found")
+    return FileResponse(path=file_path, filename="source.json", media_type="application/json")
 
 
 # ---------- refresh ---------------------------------------------------
@@ -550,6 +681,8 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
     distributed_lock = None
     distributed_lock_acquired = False
     db = None
+    backups = None
+    db_committed = False
     try:
         try:
             distributed_lock = redis_client.lock(
@@ -564,24 +697,33 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
         except Exception as exc:
             logger.warning("Redis refresh lock unavailable for %s: %s", game, exc)
 
+        source_metadata = None
         if game == "genshin":
             localization_dict, game_id = fetch_genshin_impact_update(), 1
         elif game == "starrail":
-            localization_dict, game_id = fetch_starrail_update(), 2
+            result: FetchResult = fetch_starrail_update_with_metadata()
+            localization_dict, source_metadata, game_id = result.localization_dict, result.source_metadata, 2
         elif game == "zzz":
             localization_dict, game_id = fetch_zzz_update(), 3
         else:
             logger.error("Unsupported game: %s", game)
             return
 
+        if game == "zzz":
+            localization_dict = _filter_unnamed_localization(localization_dict)
+        _validate_localization_payload(localization_dict)
         logger.info("Fetched %d items for %s", len(localization_dict), game)
         language_dicts = {
             language: _build_language_dict(language, localization_dict)
             for language in CORE_LANGUAGES
         }
         all_dict = dict(language_dicts)
+        artifacts, checksums = _build_refresh_artifacts(
+            game, language_dicts, all_dict, source_metadata
+        )
 
         db = SessionLocal()
+        backups = _publish_artifacts(game, artifacts)
         crud.clear_game_data(db, game_id, commit=False)
         crud.insert_localization_data(
             db,
@@ -592,9 +734,10 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
             cache=False,
         )
         db.commit()
+        db_committed = True
 
         # The database is now authoritative. Advance local and Redis cache
-        # generations before publishing derived dictionary files.
+        # generations after the complete artifact set has been published.
         _advance_translation_cache_generation(game_id)
         cache_invalidated = crud.invalidate_game_cache(redis_client, game_id)
         if cache_invalidated:
@@ -602,18 +745,18 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
         else:
             logger.warning("Skipping Redis cache repopulation for %s after failed invalidation", game)
 
-        for language, language_dict in language_dicts.items():
-            _write_json_atomically(
-                os.path.join("dict", game, f"{language}.json"),
-                language_dict,
-            )
-        _write_json_atomically(os.path.join("dict", game, "all.json"), all_dict)
-
-        make_checksum(game)
+        md5_dict_cache[game] = checksums
+        _finalize_artifacts(backups)
+        backups = None
         logger.info("Refresh completed for %s", game)
     except Exception:
         if db is not None:
             db.rollback()
+        if backups is not None and not db_committed:
+            try:
+                _restore_published_artifacts(set(backups), backups)
+            except Exception:
+                logger.exception("Failed to restore previous dictionaries for %s", game)
         logger.exception("Refresh failed for %s", game)
         raise
     finally:
@@ -646,7 +789,10 @@ def make_checksum(game: str):
     for g in work_list:
         dict_path = f"dict/{g}"
         os.makedirs(dict_path, exist_ok=True)
-        json_files = [f for f in os.listdir(dict_path) if f.endswith(".json") and "md5" not in f]
+        json_files = [
+            f for f in os.listdir(dict_path)
+            if f.endswith(".json") and f not in {"md5.json", "source.json"}
+        ]
         if not json_files:
             logger.warning("No JSON dictionary for %s; skipping checksum", g)
             continue
