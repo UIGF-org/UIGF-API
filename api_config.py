@@ -40,19 +40,31 @@ LANGUAGE_PAIRS = {
     "md5": "md5"
 }
 # App Settings
-TOKEN = os.getenv("TOKEN", "APITOKEN")
+TOKEN = os.getenv("TOKEN", "")
 DOCS_URL = os.getenv("DOCS_URL", "/api/v1/docs")
 API_VERSION = os.getenv("API_VERSION", "v1")
+
+# A wildcard origin cannot be combined safely with credentialed CORS. Keep the
+# existing wildcard default for compatibility and disable credentials for it.
+CORS_ALLOW_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("CORS_ALLOW_ORIGINS", "*").split(",")
+    if origin.strip()
+]
 
 # MySQL Settings
 DB_HOST = os.getenv('DB_HOST', None)
 if DB_HOST is None:
-    DB_HOST = socket.gethostbyname('host.docker.internal')
+    try:
+        DB_HOST = socket.gethostbyname('host.docker.internal')
+    except socket.gaierror:
+        DB_HOST = '127.0.0.1'
+        logger.warning("host.docker.internal is unavailable, using localhost for DB_HOST")
 logger.info(f"Using Docker gateway: {DB_HOST} as the MySQL host")
 DB_PORT = 3306
-DB_USER = os.environ['DB_USER']
-DB_PASSWORD = os.environ['DB_PASSWORD']
-DB_NAME = os.environ['DB_NAME']
+DB_USER = os.getenv('DB_USER', '')
+DB_PASSWORD = os.getenv('DB_PASSWORD', '')
+DB_NAME = os.getenv('DB_NAME', '')
 
 game_name_id_map = {
     "genshin": 1,
