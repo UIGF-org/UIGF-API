@@ -9,7 +9,16 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from db.models import I18nDict
-from main import app, get_db, identify_item_in_i18n, translate, _clear_translation_cache
+from main import (
+    _advance_translation_cache_generation,
+    _clear_translation_cache,
+    _translation_cache_get,
+    _translation_cache_set,
+    app,
+    get_db,
+    identify_item_in_i18n,
+    translate,
+)
 
 
 class ApiContractTests(unittest.TestCase):
@@ -86,6 +95,22 @@ class ApiContractTests(unittest.TestCase):
         self.assertEqual(reverse.json()["item_name"], "宜享星章")
         self.assertEqual(identified.status_code, 200)
         self.assertEqual(identified.json()["count"], 2)
+        self.assertIsInstance(identified.json()["matched"][0]["item_id"], int)
+
+    def test_cache_fill_from_an_earlier_generation_is_rejected(self):
+        _clear_translation_cache()
+        generation = _advance_translation_cache_generation(1)
+        _advance_translation_cache_generation(1)
+
+        self.assertFalse(
+            _translation_cache_set(
+                ("normal", 1, "chs", "旧值"),
+                223,
+                game_id=1,
+                generation=generation,
+            )
+        )
+        self.assertIsNone(_translation_cache_get(("normal", 1, "chs", "旧值")))
 
 
 if __name__ == "__main__":

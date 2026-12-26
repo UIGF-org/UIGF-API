@@ -17,6 +17,9 @@ Translation API for UIGF-Org, to provide fundamental i18n data for software usin
 - Configure `CORS_ALLOW_ORIGINS` as a comma-separated allowlist. The default wildcard keeps the existing public behavior and disables credentialed CORS.
 - Configure database pool settings with `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_POOL_TIMEOUT`, `DB_POOL_RECYCLE`, and `DB_CONNECT_TIMEOUT`.
 
+- Configure Redis with `REDIS_MAX_CONNECTIONS`, `REDIS_SOCKET_CONNECT_TIMEOUT`, and `REDIS_SOCKET_TIMEOUT`. Redis cache keys use a per-game generation and old-generation keys are ignored after a refresh.
+- The Compose deployment uses a Redis 8 image so persistent volumes created by the previous `redis:latest` deployment remain readable. Back up the Redis volume before changing the Redis major version.
+
 ## Live Version
 UIGF-API is currently running on [https://api.uigf.org](https://api.uigf.org) and accelerated by [Cloudflare](https://www.cloudflare.com/)
 

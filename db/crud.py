@@ -9,6 +9,43 @@ from base_logger import logger
 from api_config import game_name_id_map
 
 
+_CACHE_NAMESPACE_PREFIX = "uigf:game-{game_id}:cache-generation"
+_CACHE_KEY_PREFIX = "uigf:game-{game_id}"
+
+
+def _cache_namespace_key(game_id: int) -> str:
+    return _CACHE_NAMESPACE_PREFIX.format(game_id=game_id)
+
+
+def _cache_key_prefix(game_id: int, generation: str) -> str:
+    return f"{_CACHE_KEY_PREFIX.format(game_id=game_id)}:v{generation}"
+
+
+def get_cache_generation(redis_client: redis.Redis, game_id: int) -> Optional[str]:
+    """Return the active Redis cache generation, or None when Redis is unavailable."""
+    try:
+        generation = redis_client.get(_cache_namespace_key(game_id))
+    except Exception as e:
+        logger.error("Error reading Redis cache generation for game %s: %s", game_id, e)
+        return None
+    return str(generation) if generation is not None else None
+
+
+def get_cache_key(redis_client: redis.Redis, game_id: int, suffix: str) -> Optional[str]:
+    """Build a namespaced cache key and bypass Redis when its generation is unknown."""
+    generation = get_cache_generation(redis_client, game_id)
+    if generation is None:
+        return None
+    return f"{_cache_key_prefix(game_id, generation)}:{suffix}"
+
+
+def _next_generation(generation: Optional[str]) -> str:
+    try:
+        return str(int(generation or "0") + 1)
+    except ValueError:
+        return "1"
+
+
 def get_game_id_by_name(this_game_name: str) -> Optional[int]:
     return game_name_id_map.get(this_game_name)
 
@@ -114,6 +151,21 @@ def cache_localization_data(
         localization_dict: Dict[str, Dict[str, str]],
 ):
     """Write translations to Redis without making Redis part of the DB transaction."""
+    generation = get_cache_generation(redis_client, game_id)
+    if generation is None:
+        try:
+            namespace_key = _cache_namespace_key(game_id)
+            if not redis_client.setnx(namespace_key, "0"):
+                generation = get_cache_generation(redis_client, game_id)
+            else:
+                generation = "0"
+        except Exception as e:
+            logger.error("Error initializing Redis cache generation for game %s: %s", game_id, e)
+            return False
+    if generation is None:
+        logger.warning("Skipping Redis cache write for game %s without a cache generation", game_id)
+        return False
+
     try:
         pipe = redis_client.pipeline(transaction=False)
         languages = ("chs", "cht", "de", "en", "es", "fr", "id", "jp", "kr", "pt", "ru", "th", "vi")
@@ -126,24 +178,41 @@ def cache_localization_data(
                 f"{lang}_text": translation.get(lang, "")
                 for lang in languages
             }
-            redis_key = f"uigf:game-{game_id}:{item_id}"
+            redis_key = f"{_cache_key_prefix(game_id, generation)}:item:{item_id}"
             pipe.set(redis_key, json.dumps(data_dict, ensure_ascii=False))
             for lang in languages:
                 text = translation.get(lang, "")
                 if text:
-                    name_key = f"uigf:game-{game_id}:name:{lang}:{text}"
+                    name_key = f"{_cache_key_prefix(game_id, generation)}:name:{lang}:{text}"
                     pipe.setnx(name_key, str(item_id))
         pipe.execute()
         logger.info("All inserted entries have been cached in Redis.")
+        return True
     except Exception as e:
         logger.error("Error caching data in Redis: %s", e)
+        return False
 
 
 def invalidate_game_cache(redis_client: redis.Redis, game_id: int):
-    """Remove all cached translations for one game, best effort."""
+    """Advance the cache namespace and remove the previous generation."""
     try:
-        keys = list(redis_client.scan_iter(match=f"uigf:game-{game_id}:*"))
+        previous_generation = get_cache_generation(redis_client, game_id)
+        next_generation = _next_generation(previous_generation)
+        if not redis_client.set(_cache_namespace_key(game_id), next_generation):
+            logger.error("Failed to advance Redis cache generation for game %s", game_id)
+            return False
+
+        old_prefixes = [f"{_CACHE_KEY_PREFIX.format(game_id=game_id)}:v{previous_generation}:"]
+        if previous_generation is None:
+            # Legacy keys were written before cache generations existed.
+            old_prefixes.append(f"{_CACHE_KEY_PREFIX.format(game_id=game_id)}:")
+        keys = []
+        for prefix in old_prefixes:
+            keys.extend(redis_client.scan_iter(match=f"{prefix}*"))
+        keys = [key for key in keys if key != _cache_namespace_key(game_id)]
         if keys:
             redis_client.delete(*keys)
+        return True
     except Exception as e:
         logger.error("Error invalidating Redis cache for game %s: %s", game_id, e)
+        return False

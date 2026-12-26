@@ -92,6 +92,7 @@ md5_dict_cache: Dict[str, Dict[str, str]] = {}
 _translation_cache: OrderedDict[tuple, str] = OrderedDict()
 _translation_cache_lock = RLock()
 _translation_cache_limit = int(os.getenv("TRANSLATION_CACHE_SIZE", "4096"))
+_translation_cache_generations: Dict[int, int] = {}
 _refresh_locks = {game: Lock() for game in game_name_id_map}
 
 
@@ -103,12 +104,34 @@ def _translation_cache_get(key):
         return value
 
 
-def _translation_cache_set(key, value):
+def _translation_cache_generation(game_id: int) -> int:
     with _translation_cache_lock:
+        return _translation_cache_generations.setdefault(game_id, 0)
+
+
+def _advance_translation_cache_generation(game_id: int) -> int:
+    with _translation_cache_lock:
+        generation = _translation_cache_generations.get(game_id, 0) + 1
+        _translation_cache_generations[game_id] = generation
+        for key in list(_translation_cache):
+            if key[1] == game_id:
+                _translation_cache.pop(key, None)
+        return generation
+
+
+def _translation_cache_set(key, value, *, game_id: Optional[int] = None, generation: Optional[int] = None):
+    with _translation_cache_lock:
+        if (
+            game_id is not None
+            and generation is not None
+            and _translation_cache_generations.get(game_id, 0) != generation
+        ):
+            return False
         _translation_cache.pop(key, None)
         _translation_cache[key] = value
         while len(_translation_cache) > _translation_cache_limit:
             _translation_cache.popitem(last=False)
+        return True
 
 
 def _clear_translation_cache(game_id: Optional[int] = None):
@@ -147,13 +170,25 @@ def _parse_json_list(value: str, field_name: str):
     return parsed
 
 
-def _redis_get(request: Request, key: str):
+def _redis_get(request: Request, game_id: int, suffix: str):
     try:
         redis_client = getattr(request.app.state, "redis_client", None)
-        return redis_client.get(key) if redis_client is not None else None
+        if redis_client is None:
+            return None
+        key = crud.get_cache_key(redis_client, game_id, suffix)
+        return redis_client.get(key) if key is not None else None
     except Exception as exc:
-        logger.warning("Redis read failed for %s: %s", key, exc)
+        logger.warning("Redis read failed for game %s/%s: %s", game_id, suffix, exc)
         return None
+
+
+def _float_env(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        logger.warning("Invalid %s value, using default %.1f", name, default)
+        return default
+    return value if value > 0 else default
 
 
 # ---------------------------------------------------------------------
@@ -181,6 +216,8 @@ async def lifespan(fastapi_app: FastAPI):
         db=0,
         max_connections=int(os.getenv("REDIS_MAX_CONNECTIONS", "32")),
         decode_responses=True,
+        socket_connect_timeout=_float_env("REDIS_SOCKET_CONNECT_TIMEOUT", 5.0),
+        socket_timeout=_float_env("REDIS_SOCKET_TIMEOUT", 5.0),
     )
     fastapi_app.state.redis_client = redis.Redis(connection_pool=fastapi_app.state.redis_pool)
     logger.info("Connected to Redis")
@@ -271,14 +308,20 @@ def translate(request_data: TranslateRequest, request: Request, db: Session = De
             return TranslateResponse(item_id=[text_to_id.get(w, 0) for w in word_list])
 
         cache_key = ("normal", game_id, lang, word)
+        cache_generation = _translation_cache_generation(game_id)
         cached_item_id = _translation_cache_get(cache_key)
         if cached_item_id is not None:
             return TranslateResponse(item_id=cached_item_id, item_name=word)
 
-        redis_item_id = _redis_get(request, f"uigf:game-{game_id}:name:{lang}:{word}")
+        redis_item_id = _redis_get(request, game_id, f"name:{lang}:{word}")
         if redis_item_id is not None:
             redis_item_id = _stable_item_id([redis_item_id])
-            _translation_cache_set(cache_key, redis_item_id)
+            _translation_cache_set(
+                cache_key,
+                redis_item_id,
+                game_id=game_id,
+                generation=cache_generation,
+            )
             return TranslateResponse(item_id=redis_item_id, item_name=word)
 
         row = (
@@ -290,7 +333,12 @@ def translate(request_data: TranslateRequest, request: Request, db: Session = De
         if not row:
             raise HTTPException(status_code=404, detail="Hash ID not found")
         item_id = _stable_item_id(item[0] for item in row)
-        _translation_cache_set(cache_key, item_id)
+        _translation_cache_set(
+            cache_key,
+            item_id,
+            game_id=game_id,
+            generation=cache_generation,
+        )
         return TranslateResponse(item_id=item_id, item_name=word)
 
     # -------- id -> text ---------------
@@ -315,15 +363,21 @@ def translate(request_data: TranslateRequest, request: Request, db: Session = De
             return TranslateResponse(item_name=[id_to_text.get(str(iid), "") for iid in item_id_list])
 
         cache_key = ("reverse", game_id, lang, item_id)
+        cache_generation = _translation_cache_generation(game_id)
         cached_text = _translation_cache_get(cache_key)
         if cached_text is not None:
             return TranslateResponse(item_name=cached_text, item_id=item_id)
 
-        redis_payload = _redis_get(request, f"uigf:game-{game_id}:{item_id}")
+        redis_payload = _redis_get(request, game_id, f"item:{item_id}")
         if redis_payload:
             try:
                 redis_text = json.loads(redis_payload).get(f"{lang}_text", "")
-                _translation_cache_set(cache_key, redis_text)
+                _translation_cache_set(
+                    cache_key,
+                    redis_text,
+                    game_id=game_id,
+                    generation=cache_generation,
+                )
                 return TranslateResponse(item_name=redis_text, item_id=item_id)
             except (TypeError, json.JSONDecodeError):
                 logger.warning("Invalid Redis translation payload for %s", item_id)
@@ -335,7 +389,12 @@ def translate(request_data: TranslateRequest, request: Request, db: Session = De
         )
         if not row:
             raise HTTPException(status_code=404, detail="Word at this ID not found")
-        _translation_cache_set(cache_key, row[0])
+        _translation_cache_set(
+            cache_key,
+            row[0],
+            game_id=game_id,
+            generation=cache_generation,
+        )
         return TranslateResponse(item_name=row[0], item_id=item_id)
 
     raise HTTPException(status_code=403, detail="Translate type not supported")
@@ -372,7 +431,7 @@ def identify_item_in_i18n(game: str, word: str, db: Session = Depends(get_db)):
             for code in CORE_LANGUAGES
             if getattr(row, f"{code}_text") == word
         ]
-        matched_items.append({"item_id": str(row.item_id), "matched_langs": langs})
+        matched_items.append({"item_id": row.item_id, "matched_langs": langs})
 
     return {"count": len(matched_items), "matched": matched_items}
 
@@ -489,6 +548,7 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
         return
 
     distributed_lock = None
+    distributed_lock_acquired = False
     db = None
     try:
         try:
@@ -500,6 +560,7 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
             if not distributed_lock.acquire(blocking=False):
                 logger.warning("Refresh already running on another instance for %s", game)
                 return
+            distributed_lock_acquired = True
         except Exception as exc:
             logger.warning("Redis refresh lock unavailable for %s: %s", game, exc)
 
@@ -532,6 +593,15 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
         )
         db.commit()
 
+        # The database is now authoritative. Advance local and Redis cache
+        # generations before publishing derived dictionary files.
+        _advance_translation_cache_generation(game_id)
+        cache_invalidated = crud.invalidate_game_cache(redis_client, game_id)
+        if cache_invalidated:
+            crud.cache_localization_data(redis_client, game_id, localization_dict)
+        else:
+            logger.warning("Skipping Redis cache repopulation for %s after failed invalidation", game)
+
         for language, language_dict in language_dicts.items():
             _write_json_atomically(
                 os.path.join("dict", game, f"{language}.json"),
@@ -539,9 +609,6 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
             )
         _write_json_atomically(os.path.join("dict", game, "all.json"), all_dict)
 
-        crud.invalidate_game_cache(redis_client, game_id)
-        crud.cache_localization_data(redis_client, game_id, localization_dict)
-        _clear_translation_cache(game_id)
         make_checksum(game)
         logger.info("Refresh completed for %s", game)
     except Exception:
@@ -552,7 +619,7 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
     finally:
         if db is not None:
             db.close()
-        if distributed_lock is not None:
+        if distributed_lock is not None and distributed_lock_acquired:
             try:
                 distributed_lock.release()
             except Exception:
