@@ -3,6 +3,9 @@ import os
 import json
 import hashlib
 from contextlib import asynccontextmanager
+from collections import OrderedDict
+from tempfile import NamedTemporaryFile
+from threading import Lock, RLock
 from typing import Dict, Generator, Optional
 
 import redis
@@ -27,6 +30,7 @@ from api_config import (
     ACCEPTED_LANGUAGES,
     CORE_LANGUAGES,
     API_VERSION,
+    CORS_ALLOW_ORIGINS,
     DOCS_URL,
     LANGUAGE_PAIRS,
     SENTRY_FULL_URL,
@@ -60,7 +64,7 @@ if SENTRY_FULL_URL:
 
     sentry_sdk.init(
         dsn=SENTRY_FULL_URL,
-        send_default_pii=True,
+        send_default_pii=os.getenv("SENTRY_SEND_DEFAULT_PII", "0") == "1",
         integrations=[
             StarletteIntegration(
                 transaction_style="url",
@@ -85,6 +89,106 @@ def get_game_id_by_name(name: str) -> Optional[int]:
 
 
 md5_dict_cache: Dict[str, Dict[str, str]] = {}
+_translation_cache: OrderedDict[tuple, str] = OrderedDict()
+_translation_cache_lock = RLock()
+_translation_cache_limit = int(os.getenv("TRANSLATION_CACHE_SIZE", "4096"))
+_translation_cache_generations: Dict[int, int] = {}
+_refresh_locks = {game: Lock() for game in game_name_id_map}
+
+
+def _translation_cache_get(key):
+    with _translation_cache_lock:
+        value = _translation_cache.pop(key, None)
+        if value is not None:
+            _translation_cache[key] = value
+        return value
+
+
+def _translation_cache_generation(game_id: int) -> int:
+    with _translation_cache_lock:
+        return _translation_cache_generations.setdefault(game_id, 0)
+
+
+def _advance_translation_cache_generation(game_id: int) -> int:
+    with _translation_cache_lock:
+        generation = _translation_cache_generations.get(game_id, 0) + 1
+        _translation_cache_generations[game_id] = generation
+        for key in list(_translation_cache):
+            if key[1] == game_id:
+                _translation_cache.pop(key, None)
+        return generation
+
+
+def _translation_cache_set(key, value, *, game_id: Optional[int] = None, generation: Optional[int] = None):
+    with _translation_cache_lock:
+        if (
+            game_id is not None
+            and generation is not None
+            and _translation_cache_generations.get(game_id, 0) != generation
+        ):
+            return False
+        _translation_cache.pop(key, None)
+        _translation_cache[key] = value
+        while len(_translation_cache) > _translation_cache_limit:
+            _translation_cache.popitem(last=False)
+        return True
+
+
+def _clear_translation_cache(game_id: Optional[int] = None):
+    with _translation_cache_lock:
+        if game_id is None:
+            _translation_cache.clear()
+            return
+        for key in list(_translation_cache):
+            if key[1] == game_id:
+                _translation_cache.pop(key, None)
+
+
+def _stable_item_id(item_ids):
+    """Choose the smallest numeric ID while tolerating legacy string IDs."""
+    values = [item_id for item_id in item_ids if item_id is not None]
+    if not values:
+        return None
+    numeric_values = [int(value) for value in values if str(value).isdigit()]
+    if len(numeric_values) == len(values):
+        return min(numeric_values)
+    return min((str(value) for value in values), key=lambda value: value)
+
+
+def _parse_json_list(value: str, field_name: str):
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{field_name} must be a valid JSON list",
+        ) from exc
+    if not isinstance(parsed, list):
+        raise HTTPException(status_code=400, detail=f"{field_name} must be a JSON list")
+    if len(parsed) > 1000:
+        raise HTTPException(status_code=413, detail=f"{field_name} contains too many items")
+    return parsed
+
+
+def _redis_get(request: Request, game_id: int, suffix: str):
+    try:
+        redis_client = getattr(request.app.state, "redis_client", None)
+        if redis_client is None:
+            return None
+        key = crud.get_cache_key(redis_client, game_id, suffix)
+        return redis_client.get(key) if key is not None else None
+    except Exception as exc:
+        logger.warning("Redis read failed for game %s/%s: %s", game_id, suffix, exc)
+        return None
+
+
+def _float_env(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        logger.warning("Invalid %s value, using default %.1f", name, default)
+        return default
+    return value if value > 0 else default
 
 
 # ---------------------------------------------------------------------
@@ -107,9 +211,20 @@ def get_db() -> Generator[Session, None, None]:
 @asynccontextmanager
 async def lifespan(fastapi_app: FastAPI):
     redis_host = os.getenv("REDIS_HOST", "redis")
-    fastapi_app.state.redis_pool = redis.ConnectionPool.from_url(f"redis://{redis_host}", db=0)
+    fastapi_app.state.redis_pool = redis.ConnectionPool.from_url(
+        f"redis://{redis_host}",
+        db=0,
+        max_connections=int(os.getenv("REDIS_MAX_CONNECTIONS", "32")),
+        decode_responses=True,
+        socket_connect_timeout=_float_env("REDIS_SOCKET_CONNECT_TIMEOUT", 5.0),
+        socket_timeout=_float_env("REDIS_SOCKET_TIMEOUT", 5.0),
+    )
+    fastapi_app.state.redis_client = redis.Redis(connection_pool=fastapi_app.state.redis_pool)
     logger.info("Connected to Redis")
-    yield
+    try:
+        yield
+    finally:
+        fastapi_app.state.redis_pool.disconnect()
 
 
 app = FastAPI(
@@ -127,8 +242,8 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=CORS_ALLOW_ORIGINS,
+    allow_credentials=CORS_ALLOW_ORIGINS != ["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -142,9 +257,15 @@ async def root():
     return "api/v1/docs"
 
 
+@app.get("/healthz", tags=["system"])
+def healthz():
+    """Liveness endpoint used by the container health check."""
+    return {"status": "ok"}
+
+
 # ---------- translate -------------------------------------------------
 @app.post("/translate", response_model=TranslateResponse, tags=["translate"])
-async def translate(request_data: TranslateRequest, db: Session = Depends(get_db)):
+def translate(request_data: TranslateRequest, request: Request, db: Session = Depends(get_db)):
     lang = request_data.lang.lower()
     if lang not in CORE_LANGUAGES:
         if lang in ACCEPTED_LANGUAGES:
@@ -169,31 +290,56 @@ async def translate(request_data: TranslateRequest, db: Session = Depends(get_db
             raise HTTPException(status_code=403, detail="Language not recognized")
 
         if word.startswith("[") and word.endswith("]"):
-            try:
-                word_list = json.loads(word)
-            except json.JSONDecodeError:
-                raise HTTPException(
-                    status_code=400,
-                    detail="item_name must be a valid Python‑style JSON list",
-                )
+            word_list = _parse_json_list(word, "item_name")
             rows = (
                 db.query(column_attr, getattr(column_attr.property.parent.class_, "item_id"))
                 .filter_by(game_id=game_id)
                 .filter(column_attr.in_(word_list))
                 .all()
             )
-            text_to_id = {txt: iid for txt, iid in rows if txt}
+            text_to_ids = {}
+            for text, item_id in rows:
+                if text:
+                    text_to_ids.setdefault(text, []).append(item_id)
+            text_to_id = {
+                text: _stable_item_id(item_ids)
+                for text, item_ids in text_to_ids.items()
+            }
             return TranslateResponse(item_id=[text_to_id.get(w, 0) for w in word_list])
+
+        cache_key = ("normal", game_id, lang, word)
+        cache_generation = _translation_cache_generation(game_id)
+        cached_item_id = _translation_cache_get(cache_key)
+        if cached_item_id is not None:
+            return TranslateResponse(item_id=cached_item_id, item_name=word)
+
+        redis_item_id = _redis_get(request, game_id, f"name:{lang}:{word}")
+        if redis_item_id is not None:
+            redis_item_id = _stable_item_id([redis_item_id])
+            _translation_cache_set(
+                cache_key,
+                redis_item_id,
+                game_id=game_id,
+                generation=cache_generation,
+            )
+            return TranslateResponse(item_id=redis_item_id, item_name=word)
 
         row = (
             db.query(getattr(column_attr.property.parent.class_, "item_id"))
             .filter_by(game_id=game_id)
             .filter(column_attr == word)
-            .first()
+            .all()
         )
         if not row:
             raise HTTPException(status_code=404, detail="Hash ID not found")
-        return TranslateResponse(item_id=row[0], item_name=word)
+        item_id = _stable_item_id(item[0] for item in row)
+        _translation_cache_set(
+            cache_key,
+            item_id,
+            game_id=game_id,
+            generation=cache_generation,
+        )
+        return TranslateResponse(item_id=item_id, item_name=word)
 
     # -------- id -> text ---------------
     elif translate_type == "reverse":
@@ -206,15 +352,35 @@ async def translate(request_data: TranslateRequest, db: Session = Depends(get_db
             raise HTTPException(status_code=403, detail="Language not recognized")
 
         if item_id.startswith("[") and item_id.endswith("]"):
-            item_id_list = json.loads(item_id)
+            item_id_list = _parse_json_list(item_id, "item_id")
             rows = (
                 db.query(getattr(column_attr.property.parent.class_, "item_id"), column_attr)
                 .filter_by(game_id=game_id)
                 .filter(getattr(column_attr.property.parent.class_, "item_id").in_(item_id_list))
                 .all()
             )
-            id_to_text = {iid: txt for iid, txt in rows}
-            return TranslateResponse(item_name=[id_to_text.get(iid, "") for iid in item_id_list])
+            id_to_text = {str(iid): txt for iid, txt in rows}
+            return TranslateResponse(item_name=[id_to_text.get(str(iid), "") for iid in item_id_list])
+
+        cache_key = ("reverse", game_id, lang, item_id)
+        cache_generation = _translation_cache_generation(game_id)
+        cached_text = _translation_cache_get(cache_key)
+        if cached_text is not None:
+            return TranslateResponse(item_name=cached_text, item_id=item_id)
+
+        redis_payload = _redis_get(request, game_id, f"item:{item_id}")
+        if redis_payload:
+            try:
+                redis_text = json.loads(redis_payload).get(f"{lang}_text", "")
+                _translation_cache_set(
+                    cache_key,
+                    redis_text,
+                    game_id=game_id,
+                    generation=cache_generation,
+                )
+                return TranslateResponse(item_name=redis_text, item_id=item_id)
+            except (TypeError, json.JSONDecodeError):
+                logger.warning("Invalid Redis translation payload for %s", item_id)
 
         row = (
             db.query(column_attr)
@@ -223,6 +389,12 @@ async def translate(request_data: TranslateRequest, db: Session = Depends(get_db
         )
         if not row:
             raise HTTPException(status_code=404, detail="Word at this ID not found")
+        _translation_cache_set(
+            cache_key,
+            row[0],
+            game_id=game_id,
+            generation=cache_generation,
+        )
         return TranslateResponse(item_name=row[0], item_id=item_id)
 
     raise HTTPException(status_code=403, detail="Translate type not supported")
@@ -230,7 +402,7 @@ async def translate(request_data: TranslateRequest, db: Session = Depends(get_db
 
 # ---------- identify --------------------------------------------------
 @app.get("/identify/{game}/{word}", tags=["translate"])
-async def identify_item_in_i18n(game: str, word: str, db: Session = Depends(get_db)):
+def identify_item_in_i18n(game: str, word: str, db: Session = Depends(get_db)):
     game_id = get_game_id_by_name(game)
     if game_id is None:
         raise HTTPException(status_code=404, detail="Game not supported")
@@ -266,7 +438,10 @@ async def identify_item_in_i18n(game: str, word: str, db: Session = Depends(get_
 
 # ---------- dict download --------------------------------------------
 @app.get("/dict/{game}/{lang}.json", tags=["dictionary"])
-async def download_language_dict_json(game: str, lang: str, db: Session = Depends(get_db)):
+def download_language_dict_json(game: str, lang: str):
+    if get_game_id_by_name(game) is None:
+        raise HTTPException(status_code=403, detail="Game not supported")
+
     lang = lang.lower()
     if lang not in ACCEPTED_LANGUAGES and lang not in {"all", "md5"}:
         if len(lang) == 5 and lang in LANGUAGE_PAIRS:
@@ -278,8 +453,13 @@ async def download_language_dict_json(game: str, lang: str, db: Session = Depend
     if os.path.exists(file_path):
         return FileResponse(path=file_path, filename=f"{lang}.json", media_type="application/json")
 
-    if lang in ACCEPTED_LANGUAGES and make_language_dict_json(lang, game, db):
-        return FileResponse(path=file_path, filename=f"{lang}.json", media_type="application/json")
+    if lang in ACCEPTED_LANGUAGES:
+        db = SessionLocal()
+        try:
+            if make_language_dict_json(lang, game, db):
+                return FileResponse(path=file_path, filename=f"{lang}.json", media_type="application/json")
+        finally:
+            db.close()
 
     raise HTTPException(status_code=400, detail="Invalid request")
 
@@ -293,12 +473,51 @@ def make_language_dict_json(lang: str, game: str, db: Session) -> bool:
         return False
 
     rows = db.query(models.I18nDict.item_id, col_attr).filter_by(game_id=game_id).all()
-    os.makedirs(f"dict/{game}", exist_ok=True)
-    lang_dict = {text: iid for iid, text in rows if text}
-
-    with open(f"dict/{game}/{lang}.json", "w", encoding="utf-8") as f:
-        json.dump(lang_dict, f, indent=4, ensure_ascii=False)
+    directory = os.path.join("dict", game)
+    os.makedirs(directory, exist_ok=True)
+    lang_dict = _build_language_dict(lang, {
+        item_id: {lang: text}
+        for item_id, text in rows
+        if text
+    })
+    file_path = os.path.join(directory, f"{lang}.json")
+    _write_json_atomically(file_path, lang_dict)
     return True
+
+
+def _build_language_dict(lang: str, localization_dict: dict) -> dict:
+    text_to_ids = {}
+    for item_id, translation in localization_dict.items():
+        text = translation.get(lang, "")
+        if text:
+            text_to_ids.setdefault(text, []).append(item_id)
+    return {
+        text: _stable_item_id(item_ids)
+        for text, item_ids in text_to_ids.items()
+    }
+
+
+def _write_json_atomically(file_path: str, payload: dict):
+    directory = os.path.dirname(file_path)
+    os.makedirs(directory, exist_ok=True)
+    temporary_path = None
+    try:
+        with NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=directory,
+                prefix=".dictionary.",
+                suffix=".tmp",
+                delete=False,
+        ) as f:
+            temporary_path = f.name
+            json.dump(payload, f, indent=4, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary_path, file_path)
+    finally:
+        if temporary_path and os.path.exists(temporary_path):
+            os.remove(temporary_path)
 
 
 # ---------- refresh ---------------------------------------------------
@@ -309,6 +528,10 @@ async def refresh(
         request: Request,
         x_uigf_token: str = Header(None),
 ):
+    if game not in game_name_id_map:
+        raise HTTPException(status_code=403, detail="Game name not accepted")
+    if not TOKEN:
+        raise HTTPException(status_code=503, detail="Refresh token is not configured")
     if x_uigf_token != TOKEN:
         raise HTTPException(status_code=403, detail="Token not accepted")
 
@@ -319,8 +542,28 @@ async def refresh(
 
 
 def force_refresh_local_data(game: str, redis_client: redis.Redis):
-    db = SessionLocal()
+    local_lock = _refresh_locks.setdefault(game, Lock())
+    if not local_lock.acquire(blocking=False):
+        logger.warning("Refresh already running for %s", game)
+        return
+
+    distributed_lock = None
+    distributed_lock_acquired = False
+    db = None
     try:
+        try:
+            distributed_lock = redis_client.lock(
+                f"uigf:refresh-lock:{game}",
+                timeout=int(os.getenv("REFRESH_LOCK_TIMEOUT", "3600")),
+                blocking=False,
+            )
+            if not distributed_lock.acquire(blocking=False):
+                logger.warning("Refresh already running on another instance for %s", game)
+                return
+            distributed_lock_acquired = True
+        except Exception as exc:
+            logger.warning("Redis refresh lock unavailable for %s: %s", game, exc)
+
         if game == "genshin":
             localization_dict, game_id = fetch_genshin_impact_update(), 1
         elif game == "starrail":
@@ -332,26 +575,56 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
             return
 
         logger.info("Fetched %d items for %s", len(localization_dict), game)
-        crud.clear_game_data(db, game_id)
-        crud.insert_localization_data(db, redis_client, game_id, localization_dict)
-        db.commit()
-
-        for language in CORE_LANGUAGES:
-            make_language_dict_json(language, game, db)
-
-        all_dict = {
-            language: json.load(open(f"dict/{game}/{language}.json", encoding="utf-8"))
+        language_dicts = {
+            language: _build_language_dict(language, localization_dict)
             for language in CORE_LANGUAGES
         }
-        with open(f"dict/{game}/all.json", "w", encoding="utf-8") as f:
-            json.dump(all_dict, f, indent=4, ensure_ascii=False)
+        all_dict = dict(language_dicts)
+
+        db = SessionLocal()
+        crud.clear_game_data(db, game_id, commit=False)
+        crud.insert_localization_data(
+            db,
+            None,
+            game_id,
+            localization_dict,
+            commit=False,
+            cache=False,
+        )
+        db.commit()
+
+        # The database is now authoritative. Advance local and Redis cache
+        # generations before publishing derived dictionary files.
+        _advance_translation_cache_generation(game_id)
+        cache_invalidated = crud.invalidate_game_cache(redis_client, game_id)
+        if cache_invalidated:
+            crud.cache_localization_data(redis_client, game_id, localization_dict)
+        else:
+            logger.warning("Skipping Redis cache repopulation for %s after failed invalidation", game)
+
+        for language, language_dict in language_dicts.items():
+            _write_json_atomically(
+                os.path.join("dict", game, f"{language}.json"),
+                language_dict,
+            )
+        _write_json_atomically(os.path.join("dict", game, "all.json"), all_dict)
 
         make_checksum(game)
+        logger.info("Refresh completed for %s", game)
     except Exception:
-        db.rollback()
+        if db is not None:
+            db.rollback()
+        logger.exception("Refresh failed for %s", game)
         raise
     finally:
-        db.close()
+        if db is not None:
+            db.close()
+        if distributed_lock is not None and distributed_lock_acquired:
+            try:
+                distributed_lock.release()
+            except Exception:
+                logger.exception("Failed to release Redis refresh lock for %s", game)
+        local_lock.release()
 
 
 # ---------- checksum --------------------------------------------------
@@ -384,14 +657,15 @@ def make_checksum(game: str):
                 checksum[jf[:-5]] = hashlib.md5(rf.read()).hexdigest()
 
         md5_dict_cache[g] = checksum
-        with open(os.path.join(dict_path, "md5.json"), "w", encoding="utf-8") as wf:
-            json.dump(checksum, wf, indent=2)
+        _write_json_atomically(os.path.join(dict_path, "md5.json"), checksum)
     return True
 
 
 # ---------- debug -----------------------------------------------------
 @app.get("/sentry-debug")
 async def trigger_error():
+    if os.getenv("DEBUG") != "1":
+        raise HTTPException(status_code=404, detail="Not found")
     1 / 0  # deliberate ZeroDivisionError to test Sentry
 
 

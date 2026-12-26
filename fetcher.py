@@ -2,6 +2,7 @@ import httpx
 import io
 import json
 import os
+import time
 import zipfile
 from base_logger import logger
 
@@ -31,6 +32,61 @@ GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
 SNAP_METADATA_LANGS = ["CHS", "CHT", "DE", "EN", "ES", "FR", "ID", "IT", "JP", "KR", "PT", "RU", "TH", "TR", "VI"]
 SNAP_METADATA_ZIP_URL = "https://github.com/DGP-Studio/Snap.Metadata/archive/refs/heads/main.zip"
 SNAP_METADATA_ZIP_PREFIX = "Snap.Metadata-main"  # Folder name inside the zip
+SNAP_METADATA_ITEM_FILES = ("Weapon.json", "BeyondItem.json")
+FETCH_TIMEOUT = httpx.Timeout(120.0, connect=15.0)
+FETCH_RETRIES = 3
+FETCH_RETRY_BACKOFF_SECONDS = 0.5
+FETCH_RETRY_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+
+
+def _create_http_client(headers: dict[str, str] | None = None) -> httpx.Client:
+    """Create the shared client used by each data-source refresh."""
+    return httpx.Client(
+        headers=headers,
+        timeout=FETCH_TIMEOUT,
+        follow_redirects=True,
+    )
+
+
+def _get_with_retries(client: httpx.Client, url: str) -> httpx.Response:
+    """Fetch a URL with bounded retries for transient network failures."""
+    for attempt in range(1, FETCH_RETRIES + 1):
+        try:
+            response = client.get(url)
+            status_code = getattr(response, "status_code", 200)
+            if status_code in FETCH_RETRY_STATUS_CODES and attempt < FETCH_RETRIES:
+                delay = FETCH_RETRY_BACKOFF_SECONDS * (2 ** (attempt - 1))
+                logger.warning(
+                    "Transient HTTP %s from %s, retrying in %.1fs (%d/%d)",
+                    status_code,
+                    url,
+                    delay,
+                    attempt,
+                    FETCH_RETRIES,
+                )
+                time.sleep(delay)
+                continue
+            response.raise_for_status()
+            return response
+        except httpx.RequestError as exc:
+            if attempt >= FETCH_RETRIES:
+                raise
+            delay = FETCH_RETRY_BACKOFF_SECONDS * (2 ** (attempt - 1))
+            logger.warning(
+                "Request to %s failed with %s, retrying in %.1fs (%d/%d)",
+                url,
+                exc,
+                delay,
+                attempt,
+                FETCH_RETRIES,
+            )
+            time.sleep(delay)
+
+    raise RuntimeError(f"Failed to fetch {url}")
+
+
+def _get_json(client: httpx.Client, url: str):
+    return _get_with_retries(client, url).json()
 
 
 def _read_json_from_zip(zf: zipfile.ZipFile, path: str) -> dict | list | None:
@@ -43,6 +99,69 @@ def _read_json_from_zip(zf: zipfile.ZipFile, path: str) -> dict | list | None:
         return None
 
 
+def _read_named_items_from_zip(zf: zipfile.ZipFile, path: str) -> dict[int, str]:
+    """Read ``Id``/``Name`` entries from a Snap.Metadata item file."""
+    item_data = _read_json_from_zip(zf, path)
+    if not isinstance(item_data, list):
+        return {}
+
+    items: dict[int, str] = {}
+    for item in item_data:
+        if not isinstance(item, dict):
+            continue
+
+        item_name = item.get("Name", "")
+        item_id = item.get("Id")
+        if not item_name or item_id is None:
+            continue
+
+        try:
+            item_id_int = int(item_id)
+        except (TypeError, ValueError):
+            logger.warning("Skipping item with invalid ID in %s: %r", path, item_id)
+            continue
+
+        if item_id_int <= 0:
+            continue
+        items[item_id_int] = item_name
+
+    return items
+
+
+def _collect_genshin_language_items(
+    zf: zipfile.ZipFile, lang: str, avatar_ids: list[str]
+) -> dict[int, str]:
+    """Collect translated Genshin item names for one language."""
+    this_lang_id_to_name: dict[int, str] = {}
+
+    for item_file in SNAP_METADATA_ITEM_FILES:
+        item_path = f"{SNAP_METADATA_ZIP_PREFIX}/Genshin/{lang}/{item_file}"
+        this_lang_id_to_name.update(_read_named_items_from_zip(zf, item_path))
+
+    for avatar_id in avatar_ids:
+        avatar_path = f"{SNAP_METADATA_ZIP_PREFIX}/Genshin/{lang}/Avatar/{avatar_id}.json"
+        avatar_data = _read_json_from_zip(zf, avatar_path)
+        if not isinstance(avatar_data, dict):
+            continue
+
+        avatar_name = avatar_data.get("Name", "")
+        avatar_id_int = avatar_data.get("Id")
+        if not avatar_name or avatar_id_int is None:
+            continue
+
+        try:
+            avatar_id_int = int(avatar_id_int)
+        except (TypeError, ValueError):
+            logger.warning("Skipping avatar with invalid ID in %s: %r", avatar_path, avatar_id_int)
+            continue
+
+        if avatar_id_int <= 0:
+            continue
+        this_lang_id_to_name[avatar_id_int] = avatar_name
+
+    return this_lang_id_to_name
+
+
 def fetch_genshin_impact_update():
     """
     Fetch Genshin Impact item data from Snap.Metadata.
@@ -50,6 +169,7 @@ def fetch_genshin_impact_update():
     Optimization strategy:
     - Download the entire repository as a ZIP file (1 HTTP request)
     - Extract and process files in memory
+    - Merge weapon, BeyondItem, and avatar metadata into one translation map
     
     This reduces ~1600+ HTTP requests to just 1 request + local I/O operations.
     """
@@ -60,9 +180,8 @@ def fetch_genshin_impact_update():
     
     # Step 1: Download the repository ZIP file
     logger.info("Downloading Snap.Metadata repository ZIP...")
-    with httpx.Client(headers=headers, timeout=120.0, follow_redirects=True) as client:
-        resp = client.get(SNAP_METADATA_ZIP_URL)
-        resp.raise_for_status()
+    with _create_http_client(headers=headers) as client:
+        resp = _get_with_retries(client, SNAP_METADATA_ZIP_URL)
         zip_data = resp.content
     
     logger.info(f"Downloaded ZIP file: {len(zip_data) / 1024 / 1024:.2f} MB")
@@ -87,28 +206,7 @@ def fetch_genshin_impact_update():
         
         # Process each language
         for lang in SNAP_METADATA_LANGS:
-            this_lang_id_to_name: dict[int, str] = {}
-            
-            # Read Weapon.json
-            weapon_path = f"{SNAP_METADATA_ZIP_PREFIX}/Genshin/{lang}/Weapon.json"
-            weapon_data = _read_json_from_zip(zf, weapon_path)
-            if weapon_data:
-                for weapon in weapon_data:
-                    weapon_name = weapon.get("Name", "")
-                    weapon_id = weapon.get("Id", 0)
-                    if weapon_name and weapon_id:
-                        this_lang_id_to_name[weapon_id] = weapon_name
-            
-            # Read each Avatar file
-            for avatar_id in avatar_ids:
-                avatar_path = f"{SNAP_METADATA_ZIP_PREFIX}/Genshin/{lang}/Avatar/{avatar_id}.json"
-                avatar_data = _read_json_from_zip(zf, avatar_path)
-                if avatar_data:
-                    avatar_name = avatar_data.get("Name", "")
-                    avatar_id_int = avatar_data.get("Id", 0)
-                    if avatar_name and avatar_id_int:
-                        this_lang_id_to_name[avatar_id_int] = avatar_name
-            
+            this_lang_id_to_name = _collect_genshin_language_items(zf, lang, avatar_ids)
             id_to_name[lang] = this_lang_id_to_name
             logger.debug(f"Processed {lang}: {len(this_lang_id_to_name)} items")
     
@@ -137,21 +235,22 @@ def fetch_starrail_update():
     weapon_config_file = "ExcelOutput/EquipmentConfig.json"
     resp = {}
 
-    avatar_config_data = json.loads(httpx.get(target_host + avatar_config_file).text)
-    weapon_config_data = json.loads(httpx.get(target_host + weapon_config_file).text)
-    chs_dict = json.loads(httpx.get(target_host + "TextMap/TextMapCHS.json").text)
-    cht_dict = json.loads(httpx.get(target_host + "TextMap/TextMapCHT.json").text)
-    de_dict = json.loads(httpx.get(target_host + "TextMap/TextMapDE.json").text)
-    en_dict = json.loads(httpx.get(target_host + "TextMap/TextMapEN.json").text)
-    es_dict = json.loads(httpx.get(target_host + "TextMap/TextMapES.json").text)
-    fr_dict = json.loads(httpx.get(target_host + "TextMap/TextMapFR.json").text)
-    id_dict = json.loads(httpx.get(target_host + "TextMap/TextMapID.json").text)
-    jp_dict = json.loads(httpx.get(target_host + "TextMap/TextMapJP.json").text)
-    kr_dict = json.loads(httpx.get(target_host + "TextMap/TextMapKR.json").text)
-    pt_dict = json.loads(httpx.get(target_host + "TextMap/TextMapPT.json").text)
-    ru_dict = json.loads(httpx.get(target_host + "TextMap/TextMapRU.json").text)
-    th_dict = json.loads(httpx.get(target_host + "TextMap/TextMapTH.json").text)
-    vi_dict = json.loads(httpx.get(target_host + "TextMap/TextMapVI.json").text)
+    with _create_http_client() as client:
+        avatar_config_data = _get_json(client, target_host + avatar_config_file)
+        weapon_config_data = _get_json(client, target_host + weapon_config_file)
+        chs_dict = _get_json(client, target_host + "TextMap/TextMapCHS.json")
+        cht_dict = _get_json(client, target_host + "TextMap/TextMapCHT.json")
+        de_dict = _get_json(client, target_host + "TextMap/TextMapDE.json")
+        en_dict = _get_json(client, target_host + "TextMap/TextMapEN.json")
+        es_dict = _get_json(client, target_host + "TextMap/TextMapES.json")
+        fr_dict = _get_json(client, target_host + "TextMap/TextMapFR.json")
+        id_dict = _get_json(client, target_host + "TextMap/TextMapID.json")
+        jp_dict = _get_json(client, target_host + "TextMap/TextMapJP.json")
+        kr_dict = _get_json(client, target_host + "TextMap/TextMapKR.json")
+        pt_dict = _get_json(client, target_host + "TextMap/TextMapPT.json")
+        ru_dict = _get_json(client, target_host + "TextMap/TextMapRU.json")
+        th_dict = _get_json(client, target_host + "TextMap/TextMapTH.json")
+        vi_dict = _get_json(client, target_host + "TextMap/TextMapVI.json")
     dict_list = [chs_dict, cht_dict, de_dict, en_dict, es_dict, fr_dict, id_dict,
                  jp_dict, kr_dict, pt_dict, ru_dict, th_dict, vi_dict]
     item_list = avatar_config_data + weapon_config_data
@@ -204,7 +303,23 @@ def fetch_zzz_update():
     name_hash_id = ""
     item_id = ""
 
-    avatar_config_data = json.loads(httpx.get(target_host + avatar_config_file).text)
+    with _create_http_client() as client:
+        avatar_config_data = _get_json(client, target_host + avatar_config_file)
+        weapon_config_data = _get_json(client, target_host + weapon_config_file)
+        chs_dict = _get_json(client, target_host + "TextMap/TextMapTemplateTb.json")
+        cht_dict = _get_json(client, target_host + "TextMap/TextMap_CHTTemplateTb.json")
+        de_dict = _get_json(client, target_host + "TextMap/TextMap_DETemplateTb.json")
+        en_dict = _get_json(client, target_host + "TextMap/TextMap_ENTemplateTb.json")
+        es_dict = _get_json(client, target_host + "TextMap/TextMap_ESTemplateTb.json")
+        fr_dict = _get_json(client, target_host + "TextMap/TextMap_FRTemplateTb.json")
+        id_dict = _get_json(client, target_host + "TextMap/TextMap_IDTemplateTb.json")
+        jp_dict = _get_json(client, target_host + "TextMap/TextMap_JATemplateTb.json")
+        kr_dict = _get_json(client, target_host + "TextMap/TextMap_KOTemplateTb.json")
+        pt_dict = _get_json(client, target_host + "TextMap/TextMap_PTTemplateTb.json")
+        ru_dict = _get_json(client, target_host + "TextMap/TextMap_RUTemplateTb.json")
+        th_dict = _get_json(client, target_host + "TextMap/TextMap_THTemplateTb.json")
+        vi_dict = _get_json(client, target_host + "TextMap/TextMap_VITemplateTb.json")
+
     key_name = list(avatar_config_data.keys())
     if len(key_name) == 1:
         avatar_config_data = avatar_config_data[key_name[0]]
@@ -215,10 +330,8 @@ def fetch_zzz_update():
                 item_id = k
     if name_hash_id == "" or item_id == "":
         raise ValueError("Failed to fetch name_hash_id and item_id")
-    else:
-        logger.info(f"Successfully fetched name_hash_id: [{name_hash_id}] and item_id: [{item_id}] from zzz")
+    logger.info(f"Successfully fetched name_hash_id: [{name_hash_id}] and item_id: [{item_id}] from zzz")
 
-    weapon_config_data = json.loads(httpx.get(target_host + weapon_config_file).text)
     key_name = list(weapon_config_data.keys())
     if len(key_name) == 1:
         weapon_config_data = weapon_config_data[key_name[0]]
@@ -233,19 +346,6 @@ def fetch_zzz_update():
     weapon_config_data = list(filter(lambda x: is_valid_weapon_item(x[name_hash_id]), weapon_config_data))
 
     logger.info(f"Successfully fetched {len(avatar_config_data)} avatar items + {len(weapon_config_data)} weapon items from zzz")
-    chs_dict = json.loads(httpx.get(target_host + "TextMap/TextMapTemplateTb.json").text)
-    cht_dict = json.loads(httpx.get(target_host + "TextMap/TextMap_CHTTemplateTb.json").text)
-    de_dict = json.loads(httpx.get(target_host + "TextMap/TextMap_DETemplateTb.json").text)
-    en_dict = json.loads(httpx.get(target_host + "TextMap/TextMap_ENTemplateTb.json").text)
-    es_dict = json.loads(httpx.get(target_host + "TextMap/TextMap_ESTemplateTb.json").text)
-    fr_dict = json.loads(httpx.get(target_host + "TextMap/TextMap_FRTemplateTb.json").text)
-    id_dict = json.loads(httpx.get(target_host + "TextMap/TextMap_IDTemplateTb.json").text)
-    jp_dict = json.loads(httpx.get(target_host + "TextMap/TextMap_JATemplateTb.json").text)
-    kr_dict = json.loads(httpx.get(target_host + "TextMap/TextMap_KOTemplateTb.json").text)
-    pt_dict = json.loads(httpx.get(target_host + "TextMap/TextMap_PTTemplateTb.json").text)
-    ru_dict = json.loads(httpx.get(target_host + "TextMap/TextMap_RUTemplateTb.json").text)
-    th_dict = json.loads(httpx.get(target_host + "TextMap/TextMap_THTemplateTb.json").text)
-    vi_dict = json.loads(httpx.get(target_host + "TextMap/TextMap_VITemplateTb.json").text)
     dict_list = [chs_dict, cht_dict, de_dict, en_dict, es_dict, fr_dict, id_dict,
                  jp_dict, kr_dict, pt_dict, ru_dict, th_dict, vi_dict]
     item_list = avatar_config_data + weapon_config_data

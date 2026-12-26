@@ -6,7 +6,7 @@ services:
       context: .
       dockerfile: Dockerfile
       target: runtime
-    image: ${IMAGE_NAME}:latest
+    image: ${IMAGE_NAME}:${IMAGE_TAG:-latest}
     container_name: ${CONTAINER_NAME}-Server
     volumes:
       - ./cache:/app/cache
@@ -14,20 +14,27 @@ services:
       - ./.env:/app/.env:ro
     restart: unless-stopped
     depends_on:
-      - tunnel
+      redis:
+        condition: service_healthy
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
   redis:
     container_name: ${CONTAINER_NAME}-Redis
-    image: redis:latest
+    # Redis 8 can read snapshots written by the previous redis:latest service.
+    image: redis:8.2.6-alpine3.22
     volumes:
       - /data/docker-service/redis_cache/${IMAGE_NAME}:/data
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
 
   tunnel:
     container_name: ${CONTAINER_NAME}-Tunnel
-    image: cloudflare/cloudflared:latest
+    image: cloudflare/cloudflared:2026.12.2
     restart: unless-stopped
     command: tunnel --no-autoupdate run
     environment:
