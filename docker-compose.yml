@@ -21,8 +21,8 @@ services:
 
   redis:
     container_name: ${CONTAINER_NAME}-Redis
-    # Redis 8 can read snapshots written by the previous redis:latest service.
-    image: redis:8.2.6-alpine3.22
+    # Redis 8.12.2 can read RDB v15 snapshots produced by Redis 8.10+.
+    image: redis:8.12.2-alpine3.23
     volumes:
       - /data/docker-service/redis_cache/${IMAGE_NAME}:/data
     restart: unless-stopped
