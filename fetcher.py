@@ -388,6 +388,8 @@ def _fetch_starrail_revision(client: httpx.Client) -> dict[str, Any]:
     web_url = revision.get("web_url")
     if not all(isinstance(value, str) and value for value in (commit_id, short_id, title, committed_date)):
         raise SourceDataError("Dimbreath commit response is missing revision fields")
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", commit_id):
+        raise SourceDataError("Dimbreath commit response contains an invalid revision")
     return {
         "repository": STARRAIL_SOURCE_REPOSITORY,
         "ref": "main",
