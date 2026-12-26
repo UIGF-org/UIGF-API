@@ -1,4 +1,5 @@
 import inspect
+import hashlib
 import os
 import unittest
 from unittest.mock import patch
@@ -10,11 +11,16 @@ from sqlalchemy.pool import StaticPool
 
 from db.models import I18nDict
 from main import (
+    FetchResult,
     _advance_translation_cache_generation,
+    _build_refresh_artifacts,
     _clear_translation_cache,
+    _restore_published_artifacts,
     _translation_cache_get,
     _translation_cache_set,
+    _validate_localization_payload,
     app,
+    force_refresh_local_data,
     get_db,
     identify_item_in_i18n,
     translate,
@@ -111,6 +117,87 @@ class ApiContractTests(unittest.TestCase):
             )
         )
         self.assertIsNone(_translation_cache_get(("normal", 1, "chs", "旧值")))
+
+    def test_refresh_artifacts_include_source_record_without_hashing_it(self):
+        language_dicts = {"chs": {"测试": 1001}, "en": {"Test": 1001}}
+        artifacts, checksums = _build_refresh_artifacts(
+            "starrail",
+            language_dicts,
+            dict(language_dicts),
+            {"revision": "abc123"},
+        )
+
+        self.assertIn("source.json", artifacts)
+        self.assertIn("md5.json", artifacts)
+        self.assertNotIn("source", checksums)
+        self.assertNotIn("source.json", checksums)
+        self.assertEqual(checksums["chs"], hashlib.md5(artifacts["chs.json"]).hexdigest())
+
+    def test_refresh_validation_rejects_empty_or_oversized_names(self):
+        with self.assertRaises(ValueError):
+            _validate_localization_payload({})
+        with self.assertRaises(ValueError):
+            _validate_localization_payload({1001: {"chs": "", "en": ""}})
+        with self.assertRaises(ValueError):
+            _validate_localization_payload({1001: {"chs": "x" * 256, "en": "Test"}})
+
+    def test_refresh_rollback_restores_previous_files(self):
+        with (
+            patch("main.os.path.exists", return_value=True),
+            patch("main.os.remove") as remove,
+            patch("main.os.replace") as replace,
+        ):
+            _restore_published_artifacts(
+                {"dict/starrail/en.json"},
+                {"dict/starrail/en.json": "dict/starrail/en.json.previous"},
+            )
+
+        remove.assert_called_once_with("dict/starrail/en.json")
+        replace.assert_called_once_with(
+            "dict/starrail/en.json.previous", "dict/starrail/en.json"
+        )
+
+    def test_refresh_database_failure_restores_published_artifacts(self):
+        class FakeLock:
+            def acquire(self, blocking=False):
+                return True
+
+            def release(self):
+                return None
+
+        class FakeRedis:
+            def lock(self, *_args, **_kwargs):
+                return FakeLock()
+
+        class FakeDatabase:
+            def rollback(self):
+                return None
+
+            def commit(self):
+                raise RuntimeError("database unavailable")
+
+            def close(self):
+                return None
+
+        backups = {"dict/starrail/en.json": "dict/starrail/en.json.previous"}
+        with (
+            patch(
+                "main.fetch_starrail_update_with_metadata",
+                return_value=FetchResult(
+                    {1001: {"chs": "测试", "en": "Test"}},
+                    {"revision": "abc123"},
+                ),
+            ),
+            patch("main.SessionLocal", return_value=FakeDatabase()),
+            patch("main._publish_artifacts", return_value=backups),
+            patch("main._restore_published_artifacts") as restore,
+            patch("main.crud.clear_game_data"),
+            patch("main.crud.insert_localization_data"),
+        ):
+            with self.assertRaises(RuntimeError):
+                force_refresh_local_data("starrail", FakeRedis())
+
+        restore.assert_called_once_with(set(backups), backups)
 
 
 if __name__ == "__main__":

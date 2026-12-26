@@ -5,7 +5,16 @@ import unittest
 from unittest.mock import patch
 
 import fetcher
-from fetcher import _collect_genshin_language_items, _read_named_items_from_zip
+from fetcher import (
+    STARRAIL_LANGUAGES,
+    SourceDataError,
+    _build_starrail_localization,
+    _collect_genshin_language_items,
+    _fetch_starrail_text_map,
+    _read_named_items_from_zip,
+    _validate_starrail_config,
+    fetch_starrail_update_with_metadata,
+)
 
 
 ZIP_PREFIX = "Snap.Metadata-main"
@@ -120,6 +129,117 @@ class FetcherTests(unittest.TestCase):
         self.assertEqual(items[250001], {"chs": "强曜片形"})
         self.assertEqual(items[11501], {"chs": "测试武器"})
         self.assertEqual(items[10000001], {"chs": "测试角色"})
+
+    def test_starrail_config_validation_requires_ids_and_hashes(self):
+        valid = [{"AvatarID": 1001, "AvatarName": {"Hash": 12345}}]
+        self.assertEqual(_validate_starrail_config(valid, "AvatarID", "AvatarName"), [(1001, "12345")])
+
+        with self.assertRaises(SourceDataError):
+            _validate_starrail_config([{"AvatarID": 0, "AvatarName": {"Hash": 12345}}], "AvatarID", "AvatarName")
+        with self.assertRaises(SourceDataError):
+            _validate_starrail_config([{"AvatarID": 1001, "AvatarName": {}}], "AvatarID", "AvatarName")
+
+    def test_starrail_text_map_merges_split_files(self):
+        responses = {
+            "TextMap/TextMapKR.json": None,
+            "TextMap/TextMapKR_0.json": {"12345": "테스트"},
+            "TextMap/TextMapKR_1.json": {"67890": "추가"},
+            "TextMap/TextMapKR_2.json": None,
+        }
+
+        def fake_get_json_or_none(_client, url):
+            path = url.split("/raw/main/")[-1]
+            return responses.get(path)
+
+        with patch.object(fetcher, "_get_json_or_none", side_effect=fake_get_json_or_none):
+            selected, files = _fetch_starrail_text_map(object(), "KR", {"12345"})
+
+        self.assertEqual(selected, {"12345": "테스트"})
+        self.assertEqual(len(files), 2)
+        self.assertTrue(files[0].endswith("TextMapKR_0.json"))
+
+    def test_starrail_localization_requires_chs_and_en(self):
+        item_specs = [(1001, "12345")]
+        language_maps = {
+            language: {"12345": "测试" if language == "CHS" else "Test"}
+            for language in STARRAIL_LANGUAGES
+        }
+        result = _build_starrail_localization(item_specs, language_maps)
+        self.assertEqual(result[1001]["chs"], "测试")
+        self.assertEqual(result[1001]["en"], "Test")
+
+        language_maps["EN"] = {}
+        with self.assertRaises(SourceDataError):
+            _build_starrail_localization(item_specs, language_maps)
+
+    def test_starrail_fetch_records_source_revision(self):
+        config = [{"AvatarID": 1001, "AvatarName": {"Hash": 12345}}]
+        equipment = [{"EquipmentID": 20000, "EquipmentName": {"Hash": 67890}}]
+        revision = {
+            "id": "a" * 40,
+            "short_id": "a" * 8,
+            "title": "HSR 4.8.0",
+            "committed_date": "2026-12-24T10:55:21Z",
+            "web_url": "https://gitlab.com/example/commit/abc",
+        }
+
+        def fake_get_json(_client, url):
+            if url.endswith("AvatarConfig.json"):
+                return config
+            if url.endswith("EquipmentConfig.json"):
+                return equipment
+            if url.endswith("commits/main"):
+                return revision
+            raise AssertionError(url)
+
+        def fake_text_map(_client, language, _required_hashes):
+            chs_value = "测试" if language == "CHS" else "Test" if language == "EN" else "Name"
+            return (
+                {"12345": chs_value, "67890": chs_value},
+                [f"https://example.test/{language}.json"],
+            )
+
+        fake_client = object()
+        with (
+            patch.object(fetcher, "_create_http_client") as create_client,
+            patch.object(fetcher, "_get_json", side_effect=fake_get_json),
+            patch.object(fetcher, "_fetch_starrail_text_map", side_effect=fake_text_map),
+        ):
+            create_client.return_value.__enter__.return_value = fake_client
+            create_client.return_value.__exit__.return_value = False
+            result = fetch_starrail_update_with_metadata()
+
+        self.assertEqual(result.localization_dict[1001]["chs"], "测试")
+        self.assertEqual(result.source_metadata["revision"], "a" * 40)
+        self.assertEqual(result.source_metadata["item_count"], 2)
+        self.assertEqual(result.source_metadata["languages"], [language.lower() for language in STARRAIL_LANGUAGES])
+
+    def test_http_fetch_retries_rate_limit_and_honors_retry_after(self):
+        class Response:
+            def __init__(self, status_code, headers=None):
+                self.status_code = status_code
+                self.headers = headers or {}
+
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    raise AssertionError("the successful response should be returned")
+
+        class Client:
+            def __init__(self):
+                self.calls = 0
+
+            def get(self, _url):
+                self.calls += 1
+                if self.calls == 1:
+                    return Response(429, {"Retry-After": "0"})
+                return Response(200)
+
+        client = Client()
+        with patch.object(fetcher.time, "sleep") as sleep:
+            response = fetcher._get_with_retries(client, "https://example.test/data.json")
+
+        self.assertEqual(response.status_code, 200)
+        sleep.assert_called_once_with(fetcher.FETCH_RETRY_BACKOFF_SECONDS)
 
 
 if __name__ == "__main__":
