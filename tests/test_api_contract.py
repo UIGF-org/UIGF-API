@@ -15,6 +15,7 @@ from main import (
     _advance_translation_cache_generation,
     _build_refresh_artifacts,
     _clear_translation_cache,
+    _filter_unnamed_localization,
     _restore_published_artifacts,
     _translation_cache_get,
     _translation_cache_set,
@@ -140,6 +141,16 @@ class ApiContractTests(unittest.TestCase):
             _validate_localization_payload({1001: {"chs": "", "en": ""}})
         with self.assertRaises(ValueError):
             _validate_localization_payload({1001: {"chs": "x" * 256, "en": "Test"}})
+
+    def test_zzz_refresh_filter_drops_unnamed_items_before_validation(self):
+        filtered = _filter_unnamed_localization(
+            {
+                1001: {"chs": "", "en": ""},
+                1002: {"chs": "测试", "en": "Test"},
+            }
+        )
+        self.assertEqual(list(filtered), [1002])
+        _validate_localization_payload(filtered)
 
     def test_refresh_rollback_restores_previous_files(self):
         with (

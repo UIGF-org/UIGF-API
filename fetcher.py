@@ -2,6 +2,7 @@ import httpx
 import io
 import json
 import os
+import re
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -42,7 +43,8 @@ FETCH_RETRIES = 5
 FETCH_RETRY_BACKOFF_SECONDS = 1.0
 FETCH_RETRY_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 
-STARRAIL_SOURCE_BASE_URL = "https://gitlab.com/Dimbreath/turnbasedgamedata/-/raw/main/"
+STARRAIL_SOURCE_RAW_ROOT = "https://gitlab.com/Dimbreath/turnbasedgamedata/-/raw/"
+STARRAIL_SOURCE_BASE_URL = STARRAIL_SOURCE_RAW_ROOT + "main/"
 STARRAIL_SOURCE_COMMIT_URL = (
     "https://gitlab.com/api/v4/projects/Dimbreath%2Fturnbasedgamedata/repository/commits/main"
 )
@@ -71,6 +73,9 @@ class FetchResult:
 
     localization_dict: dict[int, dict[str, str]]
     source_metadata: dict[str, Any]
+
+
+_MISSING_SOURCE_FILE = object()
 
 
 def _create_http_client(headers: dict[str, str] | None = None) -> httpx.Client:
@@ -275,10 +280,12 @@ def fetch_genshin_impact_update():
 def _positive_int(value: Any, field_name: str) -> int:
     if isinstance(value, bool):
         raise SourceDataError(f"{field_name} must be a positive integer")
-    try:
-        result = int(value)
-    except (TypeError, ValueError) as exc:
-        raise SourceDataError(f"{field_name} must be a positive integer") from exc
+    if isinstance(value, int):
+        result = value
+    elif isinstance(value, str) and re.fullmatch(r"[0-9]+", value.strip()):
+        result = int(value.strip())
+    else:
+        raise SourceDataError(f"{field_name} must be a positive integer")
     if result <= 0:
         raise SourceDataError(f"{field_name} must be a positive integer")
     return result
@@ -319,35 +326,40 @@ def _validate_text_map(
     return payload
 
 
-def _get_json_or_none(client: httpx.Client, url: str):
+def _get_json_or_missing(client: httpx.Client, url: str):
     try:
-        return _get_json(client, url)
+        response = _get_with_retries(client, url)
     except httpx.HTTPStatusError as exc:
         if exc.response is not None and exc.response.status_code == 404:
-            return None
+            return _MISSING_SOURCE_FILE
         raise
+    payload = response.json()
+    if payload is None:
+        raise SourceDataError(f"Source returned JSON null for {url}")
+    return payload
 
 
 def _fetch_starrail_text_map(
     client: httpx.Client,
     language: str,
     required_hashes: set[str],
+    source_base_url: str,
 ) -> tuple[dict[str, str], list[str]]:
     """Fetch one language, handling Dimbreath's split TextMap files."""
     base_path = f"TextMap/TextMap{language}"
-    canonical_url = STARRAIL_SOURCE_BASE_URL + f"{base_path}.json"
-    payload = _get_json_or_none(client, canonical_url)
+    canonical_url = source_base_url + f"{base_path}.json"
+    payload = _get_json_or_missing(client, canonical_url)
     used_files: list[str] = []
 
-    if payload is not None:
+    if payload is not _MISSING_SOURCE_FILE:
         text_map = _validate_text_map(payload, language, required_hashes)
         used_files.append(canonical_url)
     else:
         merged: dict[str, str] = {}
         for chunk_index in range(STARRAIL_TEXT_MAP_CHUNK_LIMIT):
-            chunk_url = STARRAIL_SOURCE_BASE_URL + f"{base_path}_{chunk_index}.json"
-            chunk_payload = _get_json_or_none(client, chunk_url)
-            if chunk_payload is None:
+            chunk_url = source_base_url + f"{base_path}_{chunk_index}.json"
+            chunk_payload = _get_json_or_missing(client, chunk_url)
+            if chunk_payload is _MISSING_SOURCE_FILE:
                 if chunk_index == 0:
                     raise SourceDataError(f"No TextMap file found for {language}")
                 break
@@ -413,9 +425,10 @@ def fetch_starrail_update_with_metadata() -> FetchResult:
         # Keep the small control requests sequential. GitLab applies shared
         # rate limits to the raw and API endpoints, while the TextMaps below
         # benefit from bounded parallelism.
-        avatar_config = _get_json(client, STARRAIL_SOURCE_BASE_URL + "ExcelOutput/AvatarConfig.json")
-        equipment_config = _get_json(client, STARRAIL_SOURCE_BASE_URL + "ExcelOutput/EquipmentConfig.json")
         source_metadata = _fetch_starrail_revision(client)
+        source_base_url = STARRAIL_SOURCE_RAW_ROOT + f"{source_metadata['revision']}/"
+        avatar_config = _get_json(client, source_base_url + "ExcelOutput/AvatarConfig.json")
+        equipment_config = _get_json(client, source_base_url + "ExcelOutput/EquipmentConfig.json")
 
         avatar_items = _validate_starrail_config(avatar_config, "AvatarID", "AvatarName")
         equipment_items = _validate_starrail_config(equipment_config, "EquipmentID", "EquipmentName")
@@ -429,7 +442,13 @@ def fetch_starrail_update_with_metadata() -> FetchResult:
         source_files: dict[str, list[str]] = {}
         with ThreadPoolExecutor(max_workers=STARRAIL_FETCH_WORKERS) as executor:
             futures = {
-                language: executor.submit(_fetch_starrail_text_map, client, language, required_hashes)
+                language: executor.submit(
+                    _fetch_starrail_text_map,
+                    client,
+                    language,
+                    required_hashes,
+                    source_base_url,
+                )
                 for language in STARRAIL_LANGUAGES
             }
             for language in STARRAIL_LANGUAGES:
@@ -441,13 +460,13 @@ def fetch_starrail_update_with_metadata() -> FetchResult:
     source_metadata.update(
         {
             "schema_version": 1,
-            "source_url": STARRAIL_SOURCE_BASE_URL,
+            "source_url": source_base_url,
             "fetched_at": datetime.now(timezone.utc).isoformat(),
             "item_count": len(localization),
             "languages": list(STARRAIL_LANGUAGE_CODES),
             "files": {
-                "avatar_config": STARRAIL_SOURCE_BASE_URL + "ExcelOutput/AvatarConfig.json",
-                "equipment_config": STARRAIL_SOURCE_BASE_URL + "ExcelOutput/EquipmentConfig.json",
+                "avatar_config": source_base_url + "ExcelOutput/AvatarConfig.json",
+                "equipment_config": source_base_url + "ExcelOutput/EquipmentConfig.json",
                 "text_maps": source_files,
             },
         }

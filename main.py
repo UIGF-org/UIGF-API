@@ -2,6 +2,7 @@
 import os
 import json
 import hashlib
+import shutil
 import uuid
 from contextlib import asynccontextmanager
 from collections import OrderedDict
@@ -529,7 +530,7 @@ def _write_json_atomically(file_path: str, payload: dict):
     _write_bytes_atomically(file_path, _json_bytes(payload))
 
 
-def _validate_localization_payload(localization_dict: dict) -> None:
+def _validate_localization_payload(localization_dict: dict, *, require_name: bool = True) -> None:
     if not isinstance(localization_dict, dict) or not localization_dict:
         raise ValueError("Fetched localization data must be a non-empty object")
     for item_id, translations in localization_dict.items():
@@ -537,12 +538,20 @@ def _validate_localization_payload(localization_dict: dict) -> None:
             raise ValueError(f"Invalid item ID in fetched localization data: {item_id!r}")
         if not isinstance(translations, dict):
             raise ValueError(f"Invalid translations for item {item_id}")
-        if not any(translations.get(language, "") for language in CORE_LANGUAGES):
+        if require_name and not any(translations.get(language, "") for language in CORE_LANGUAGES):
             raise ValueError(f"Item {item_id} has no localized name")
         for language in CORE_LANGUAGES:
             text = translations.get(language, "")
             if not isinstance(text, str) or len(text) > 255:
                 raise ValueError(f"Invalid {language} text for item {item_id}")
+
+
+def _filter_unnamed_localization(localization_dict: dict) -> dict:
+    return {
+        item_id: translations
+        for item_id, translations in localization_dict.items()
+        if any(translations.get(language, "") for language in CORE_LANGUAGES)
+    }
 
 
 def _build_refresh_artifacts(
@@ -570,11 +579,20 @@ def _build_refresh_artifacts(
 def _restore_published_artifacts(
     targets: set[str], backups: dict[str, str | None]
 ) -> None:
+    restored_targets: set[str] = set()
     for target in targets:
-        if os.path.exists(target):
+        backup = backups.get(target)
+        if backup and os.path.exists(backup):
+            if os.path.exists(target):
+                os.remove(target)
+            os.replace(backup, target)
+            restored_targets.add(target)
+        elif os.path.exists(target):
             os.remove(target)
     for target, backup in backups.items():
-        if backup and os.path.exists(backup):
+        if target not in restored_targets and backup and os.path.exists(backup):
+            if os.path.exists(target):
+                os.remove(target)
             os.replace(backup, target)
 
 
@@ -589,17 +607,17 @@ def _publish_artifacts(game: str, artifacts: dict[str, bytes]) -> dict[str, str 
     try:
         for name, payload in artifacts.items():
             staged_path = os.path.join(directory, f".{transaction_id}.{name}.tmp")
+            staged[name] = staged_path
             with open(staged_path, "wb") as stream:
                 stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
-            staged[name] = staged_path
 
         for name in artifacts:
             target = os.path.join(directory, name)
             backup = f"{target}.{transaction_id}.bak" if os.path.exists(target) else None
             if backup:
-                os.replace(target, backup)
+                shutil.copy2(target, backup)
             backups[target] = backup
             os.replace(staged[name], target)
             published.add(target)
@@ -691,6 +709,8 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
             logger.error("Unsupported game: %s", game)
             return
 
+        if game == "zzz":
+            localization_dict = _filter_unnamed_localization(localization_dict)
         _validate_localization_payload(localization_dict)
         logger.info("Fetched %d items for %s", len(localization_dict), game)
         language_dicts = {

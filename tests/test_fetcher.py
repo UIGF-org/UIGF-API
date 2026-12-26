@@ -147,12 +147,15 @@ class FetcherTests(unittest.TestCase):
             "TextMap/TextMapKR_2.json": None,
         }
 
-        def fake_get_json_or_none(_client, url):
-            path = url.split("/raw/main/")[-1]
-            return responses.get(path)
+        def fake_get_json_or_missing(_client, url):
+            path = url.split("/raw/immutable-sha/")[-1]
+            value = responses.get(path)
+            return fetcher._MISSING_SOURCE_FILE if value is None else value
 
-        with patch.object(fetcher, "_get_json_or_none", side_effect=fake_get_json_or_none):
-            selected, files = _fetch_starrail_text_map(object(), "KR", {"12345"})
+        with patch.object(fetcher, "_get_json_or_missing", side_effect=fake_get_json_or_missing):
+            selected, files = _fetch_starrail_text_map(
+                object(), "KR", {"12345"}, "https://example.test/raw/immutable-sha/"
+            )
 
         self.assertEqual(selected, {"12345": "테스트"})
         self.assertEqual(len(files), 2)
@@ -192,11 +195,11 @@ class FetcherTests(unittest.TestCase):
                 return revision
             raise AssertionError(url)
 
-        def fake_text_map(_client, language, _required_hashes):
+        def fake_text_map(_client, language, _required_hashes, source_base_url):
             chs_value = "测试" if language == "CHS" else "Test" if language == "EN" else "Name"
             return (
                 {"12345": chs_value, "67890": chs_value},
-                [f"https://example.test/{language}.json"],
+                [f"{source_base_url}TextMap/TextMap{language}.json"],
             )
 
         fake_client = object()
@@ -213,6 +216,36 @@ class FetcherTests(unittest.TestCase):
         self.assertEqual(result.source_metadata["revision"], "a" * 40)
         self.assertEqual(result.source_metadata["item_count"], 2)
         self.assertEqual(result.source_metadata["languages"], [language.lower() for language in STARRAIL_LANGUAGES])
+        self.assertIn("/raw/" + "a" * 40 + "/", result.source_metadata["source_url"])
+
+    def test_starrail_rejects_successful_json_null(self):
+        class Response:
+            status_code = 200
+            headers = {}
+
+            def json(self):
+                return None
+
+            def raise_for_status(self):
+                return None
+
+        with patch.object(fetcher, "_get_with_retries", return_value=Response()):
+            with self.assertRaises(SourceDataError):
+                fetcher._get_json_or_missing(object(), "https://example.test/null.json")
+
+    def test_starrail_rejects_fractional_ids_and_hashes(self):
+        with self.assertRaises(SourceDataError):
+            _validate_starrail_config(
+                [{"AvatarID": 1001.9, "AvatarName": {"Hash": 12345}}],
+                "AvatarID",
+                "AvatarName",
+            )
+        with self.assertRaises(SourceDataError):
+            _validate_starrail_config(
+                [{"AvatarID": 1001, "AvatarName": {"Hash": 12345.9}}],
+                "AvatarID",
+                "AvatarName",
+            )
 
     def test_http_fetch_retries_rate_limit_and_honors_retry_after(self):
         class Response:
