@@ -17,6 +17,9 @@ const state = {
   jobs: new Map(),
   cursor: null,
   activeFilters: {},
+  displayedJobs: [],
+  watchers: new Set(),
+  logsRequestId: 0,
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -51,7 +54,9 @@ async function api(path, options = {}) {
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(payload.detail || `请求失败（${response.status}）`);
+    const error = new Error(payload.detail || `请求失败（${response.status}）`);
+    error.status = response.status;
+    throw error;
   }
   return payload;
 }
@@ -97,7 +102,10 @@ function statusPill(status) {
 
 function renderLogs(items, append = false) {
   const tbody = $("#log-rows");
-  if (!append) tbody.replaceChildren();
+  if (!append) {
+    tbody.replaceChildren();
+    state.displayedJobs = [];
+  }
   if (!items.length && !append) {
     const row = document.createElement("tr");
     const cell = document.createElement("td");
@@ -109,6 +117,7 @@ function renderLogs(items, append = false) {
   }
   for (const job of items) {
     state.jobs.set(job.job_id, job);
+    state.displayedJobs.push(job);
     const row = document.createElement("tr");
     const gameCell = document.createElement("td");
     gameCell.textContent = gameLabel(job.game);
@@ -122,19 +131,31 @@ function renderLogs(items, append = false) {
     countCell.textContent = job.item_count ?? "—";
     const resultCell = document.createElement("td");
     resultCell.className = "result-cell";
-    resultCell.title = job.error_summary || "点击查看详情";
-    resultCell.textContent = job.error_summary || (job.status === "succeeded" ? "更新完成" : "点击查看详情");
-    resultCell.addEventListener("click", () => openDetail(job));
+    const detailButton = document.createElement("button");
+    detailButton.type = "button";
+    detailButton.className = "result-detail-button";
+    detailButton.title = job.error_summary || "点击查看详情";
+    detailButton.textContent = job.error_summary || (job.status === "succeeded" ? "更新完成" : "点击查看详情");
+    detailButton.addEventListener("click", () => openDetail(job));
+    resultCell.append(detailButton);
     row.append(gameCell, statusCell, timeCell, durationCell, countCell, resultCell);
     tbody.append(row);
   }
-  $("#log-count").textContent = items.length ? `显示 ${items.length} 条` : "—";
+  $("#log-count").textContent = state.displayedJobs.length ? `显示 ${state.displayedJobs.length} 条` : "—";
   renderGameCards();
-  updateSuccessSummary(items);
+  for (const job of state.displayedJobs) {
+    if (["queued", "running"].includes(job.status)) startWatching(job.job_id);
+  }
+  updateSuccessSummary(state.displayedJobs);
 }
 
 function updateSuccessSummary(items) {
-  const latest = items.find((job) => job.status === "succeeded");
+  const latest = items
+    .filter((job) => job.status === "succeeded" && job.finished_at)
+    .reduce((current, job) => {
+      if (!current) return job;
+      return new Date(job.finished_at) > new Date(current.finished_at) ? job : current;
+    }, null);
   $("#success-count").textContent = latest ? formatTime(latest.finished_at) : "—";
 }
 
@@ -148,17 +169,19 @@ function queryFromFilters() {
 }
 
 async function loadLogs({ append = false } = {}) {
+  const requestId = ++state.logsRequestId;
   try {
     const params = queryFromFilters();
     const cursorParam = append && state.cursor !== null ? `&cursor=${encodeURIComponent(state.cursor)}` : "";
     const payload = await api(`/admin/api/refresh/logs?${params}${cursorParam}`);
+    if (requestId !== state.logsRequestId) return;
     state.cursor = payload.next_cursor;
     $("#next-page").disabled = !state.cursor;
     renderLogs(payload.items || [], append);
     $("#last-updated").textContent = `更新于 ${formatTime(new Date().toISOString())}`;
     showNotice("");
   } catch (error) {
-    showNotice(error.message);
+    if (requestId === state.logsRequestId) showNotice(error.message);
   }
 }
 
@@ -187,7 +210,7 @@ function openConfirm(game) {
       state.jobs.set(job.job_id, job);
       dialog.close();
       renderGameCards();
-      await watchJob(job.job_id);
+      startWatching(job.job_id);
     } catch (error) {
       showNotice(error.message);
     } finally {
@@ -198,21 +221,37 @@ function openConfirm(game) {
   dialog.showModal();
 }
 
+function startWatching(jobId) {
+  if (state.watchers.has(jobId)) return;
+  state.watchers.add(jobId);
+  void watchJob(jobId);
+}
+
 async function watchJob(jobId) {
-  for (;;) {
-    await new Promise((resolve) => setTimeout(resolve, 1200));
-    try {
-      const job = await api(`/admin/api/refresh/${encodeURIComponent(jobId)}`);
-      state.jobs.set(job.job_id, job);
-      renderGameCards();
-      if (!["queued", "running"].includes(job.status)) {
-        await loadLogs();
-        return;
+  let failures = 0;
+  try {
+    for (;;) {
+      await new Promise((resolve) => setTimeout(resolve, failures ? Math.min(1000 * 2 ** failures, 10000) : 1200));
+      try {
+        const job = await api(`/admin/api/refresh/${encodeURIComponent(jobId)}`);
+        failures = 0;
+        state.jobs.set(job.job_id, job);
+        renderGameCards();
+        if (!["queued", "running"].includes(job.status)) {
+          await loadLogs();
+          return;
+        }
+      } catch (error) {
+        if (error.status === 404) {
+          showNotice(error.message);
+          return;
+        }
+        failures += 1;
+        showNotice(`状态查询暂时失败，正在重试（第 ${failures} 次）`);
       }
-    } catch (error) {
-      showNotice(error.message);
-      return;
     }
+  } finally {
+    state.watchers.delete(jobId);
   }
 }
 
