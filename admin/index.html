@@ -3,71 +3,124 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="light" />
     <title>UIGF 更新控制台</title>
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
-    <div class="shell">
-      <header class="topbar">
-        <div>
-          <p class="eyebrow">UIGF / OPERATIONS</p>
-          <h1>更新控制台</h1>
-          <p class="subtitle">集中执行游戏数据刷新，查看每次运行的结果。</p>
-        </div>
-        <div class="security-badge">
+    <div class="app-shell">
+      <header class="app-header">
+        <a class="brand" href="/admin/" aria-label="UIGF Operations">
+          <span class="brand-mark">U</span>
+          <span class="brand-name">UIGF</span>
+          <span class="brand-divider">/</span>
+          <span class="brand-section">Operations</span>
+        </a>
+        <div class="header-status" aria-label="安全边界">
           <span class="status-dot"></span>
           <span>Cloudflare Zero Trust</span>
         </div>
       </header>
 
       <main>
-        <section class="summary-grid" aria-label="运行概览">
-          <article class="summary-card">
-            <span class="summary-label">当前运行</span>
-            <strong id="running-count">0</strong>
-            <span class="summary-hint">按游戏独立调度</span>
-          </article>
-          <article class="summary-card">
-            <span class="summary-label">最近成功</span>
-            <strong id="success-count">—</strong>
-            <span class="summary-hint">最近一次完成的刷新</span>
-          </article>
-          <article class="summary-card">
-            <span class="summary-label">日志保留</span>
-            <strong id="log-retention">15 天</strong>
-            <span class="summary-hint">由部署配置控制</span>
-          </article>
-        </section>
-
-        <section class="panel refresh-panel">
-          <div class="panel-heading">
-            <div>
-              <p class="eyebrow">REFRESH JOBS</p>
-              <h2>数据刷新</h2>
-            </div>
-            <span class="muted">运行中会锁定同一游戏</span>
+        <section class="page-intro" aria-labelledby="page-title">
+          <div>
+            <p class="eyebrow">DATA OPERATIONS</p>
+            <h1 id="page-title">更新控制台</h1>
+            <p class="page-subtitle">集中执行游戏数据刷新，快速确认运行状态和发布结果。</p>
           </div>
-          <div id="game-grid" class="game-grid" aria-live="polite"></div>
+          <div class="intro-note">
+            <span class="intro-note-label">刷新策略</span>
+            <strong>同一游戏按任务串行</strong>
+            <span>运行中的任务会自动锁定重复提交。</span>
+          </div>
         </section>
 
-        <section class="panel log-panel">
+        <section class="metrics" aria-label="运行概览">
+          <article class="metric">
+            <span class="metric-label">当前运行</span>
+            <strong id="running-count">0</strong>
+            <span class="metric-detail">按游戏独立调度</span>
+          </article>
+          <article class="metric">
+            <span class="metric-label">最近成功</span>
+            <strong id="success-count">暂无记录</strong>
+            <span class="metric-detail">最近一次完成的刷新</span>
+          </article>
+          <article class="metric">
+            <span class="metric-label">日志保留</span>
+            <strong id="log-retention">15 天</strong>
+            <span class="metric-detail">由部署配置控制</span>
+          </article>
+          <article class="metric metric-context">
+            <span class="metric-label">数据源</span>
+            <strong>UIGF API</strong>
+            <span class="metric-detail">字典与校验和同步发布</span>
+          </article>
+        </section>
+
+        <div class="workspace-grid">
+          <section class="panel refresh-panel" aria-labelledby="refresh-title">
+            <div class="panel-heading">
+              <div>
+                <p class="eyebrow">REFRESH JOBS</p>
+                <h2 id="refresh-title">数据刷新</h2>
+              </div>
+              <span class="panel-caption">选择一个游戏开始任务</span>
+            </div>
+            <div id="game-grid" class="game-grid" aria-live="polite"></div>
+          </section>
+
+          <aside class="panel context-panel" aria-labelledby="context-title">
+            <div class="panel-heading">
+              <div>
+                <p class="eyebrow">RUNBOOK</p>
+                <h2 id="context-title">运行提示</h2>
+              </div>
+            </div>
+            <div class="context-list">
+              <div class="context-item">
+                <span class="context-icon context-icon-blue">01</span>
+                <div>
+                  <strong>刷新会在后台执行</strong>
+                  <p>提交后可以继续查看日志，页面会自动跟踪任务状态。</p>
+                </div>
+              </div>
+              <div class="context-item">
+                <span class="context-icon context-icon-green">02</span>
+                <div>
+                  <strong>先校验成功状态</strong>
+                  <p>失败任务会保留错误摘要，便于定位上游或缓存问题。</p>
+                </div>
+              </div>
+              <div class="context-item">
+                <span class="context-icon context-icon-amber">03</span>
+                <div>
+                  <strong>日志只保留配置周期</strong>
+                  <p>当前保留期为 <span id="context-retention">15 天</span>，过期记录会自动清理。</p>
+                </div>
+              </div>
+            </div>
+          </aside>
+        </div>
+
+        <section class="panel log-panel" aria-labelledby="log-title">
           <div class="panel-heading log-heading">
             <div>
               <p class="eyebrow">REFRESH LOG</p>
-              <h2>运行日志</h2>
+              <h2 id="log-title">运行日志</h2>
             </div>
             <button id="reload-logs" class="button button-ghost" type="button">刷新列表</button>
           </div>
           <div class="filters" role="group" aria-label="日志筛选">
             <label>
-              游戏
+              <span>游戏</span>
               <select id="filter-game">
                 <option value="">全部游戏</option>
               </select>
             </label>
             <label>
-              状态
+              <span>状态</span>
               <select id="filter-status">
                 <option value="">全部状态</option>
                 <option value="queued">等待中</option>
@@ -79,11 +132,11 @@
               </select>
             </label>
             <label>
-              起始时间
+              <span>起始时间</span>
               <input id="filter-from" type="datetime-local" />
             </label>
             <label>
-              结束时间
+              <span>结束时间</span>
               <input id="filter-to" type="datetime-local" />
             </label>
             <button id="apply-filters" class="button button-primary" type="button">应用筛选</button>
@@ -107,7 +160,7 @@
             </table>
           </div>
           <div class="table-footer">
-            <span id="log-count" class="muted">—</span>
+            <span id="log-count" class="muted">暂无记录</span>
             <button id="next-page" class="button button-ghost" type="button" disabled>加载更多</button>
           </div>
         </section>
@@ -115,7 +168,7 @@
 
       <footer>
         <span>日志仅保存在 Redis，超过保留期会自动清理。</span>
-        <span id="last-updated">—</span>
+        <span id="last-updated">未更新</span>
       </footer>
     </div>
 

@@ -71,8 +71,11 @@ game_name_id_map = {
     "starrail": 2,
     "zzz": 3,
     "ugc": 4,
-    "genshinfull": 5,
 }
+VIRTUAL_GAMES = frozenset({"genshinfull"})
+READABLE_GAMES = frozenset(game_name_id_map) | VIRTUAL_GAMES
 REFRESHABLE_GAMES = frozenset({"genshin", "starrail", "zzz"})
-GENSHIN_DATA_PACKAGES = ("genshin", "ugc", "genshinfull")
+GENSHIN_DATA_PACKAGES = ("genshin", "ugc")
+GENSHIN_ALL_PACKAGES = ("genshin", "ugc", "genshinfull")
+LEGACY_VIRTUAL_GAME_IDS = {"genshinfull": 5}
 SENTRY_FULL_URL = os.getenv("SENTRY_FULL_URL", None)

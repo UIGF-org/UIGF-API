@@ -14,7 +14,7 @@ Translation API for UIGF-Org, to provide fundamental i18n data for software usin
 
 - The liveness endpoint is `GET /healthz`.
 - A refresh requires the `x-uigf-token` header and runs in the existing background task flow.
-- The maintenance dashboard is available at `/admin/` when the service is placed behind Cloudflare Zero Trust. It provides refresh controls for Genshin, Star Rail, and Zenless Zone Zero, plus filtered refresh logs. The Genshin refresh updates all three Genshin data packages in one job.
+- The maintenance dashboard is available at `/admin/` when the service is placed behind Cloudflare Zero Trust. It provides refresh controls for Genshin, Star Rail, and Zenless Zone Zero, plus filtered refresh logs. The Genshin refresh updates the two persisted Genshin packages in one job.
 - Dashboard refreshes use the `/admin/api` routes and return a `job_id`. The dashboard routes rely on the external Zero Trust boundary. The existing `/refresh/{game}` route continues to require `x-uigf-token` for AstrBot and other API clients.
 - The dashboard API exposes `POST /admin/api/refresh/{game}`, `GET /admin/api/refresh/{job_id}`, and `GET /admin/api/refresh/logs`. Logs can be filtered by game, status, and time range.
 - Refresh logs are stored in Redis with structured job state and are removed after `REFRESH_LOG_RETENTION_DAYS` days. The default is 15 days. Cleanup runs every `REFRESH_LOG_CLEANUP_INTERVAL_SECONDS` seconds, which defaults to one hour.
@@ -35,11 +35,11 @@ The translation, identify, dictionary, and checksum endpoints accept these Gensh
 
 - `genshin` (`game_id=1`) contains Genshin Impact characters and weapons from `Avatar/*` and `Weapon.json`.
 - `ugc` (`game_id=4`) contains Thousand Stars Encounter entries from `BeyondItem.json`.
-- `genshinfull` (`game_id=5`) contains the union of `genshin` and `ugc`.
+- `genshinfull` is a virtual package that combines `genshin` and `ugc` at request time.
 
-The existing `game_id` values for `genshin`, `starrail`, and `zzz` remain unchanged. `ugc` and `genshinfull` are read-only package IDs. Use `/refresh/genshin` to fetch the source ZIP once and update all three Genshin packages together. The refresh endpoint does not accept `ugc` or `genshinfull` as independent refresh targets.
+The existing `game_id` values for `genshin`, `starrail`, and `zzz` remain unchanged. Only `game_id=1` and `game_id=4` store Genshin data. `ugc` and `genshinfull` are read-only package IDs. Use `/refresh/genshin` to fetch the source ZIP once and update the two persisted packages. The refresh endpoint does not accept `ugc` or `genshinfull` as independent refresh targets.
 
-After deploying the package split, run one controlled `/refresh/genshin` request. This rebuilds the existing `game_id=1` and `dict/genshin` data without UGC entries, then creates the `ugc` and `genshinfull` database partitions and dictionary directories.
+After deploying the package split, run one controlled `/refresh/genshin` request. This rebuilds `game_id=1` without UGC entries, rebuilds `game_id=4` with UGC entries, and removes any legacy `game_id=5` rows or `dict/genshinfull` files.
 Before that refresh, package dictionary requests return `404` instead of creating empty dictionary files.
 
 ## Live Version

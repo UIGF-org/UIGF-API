@@ -216,3 +216,16 @@ def invalidate_game_cache(redis_client: redis.Redis, game_id: int):
     except Exception as e:
         logger.error("Error invalidating Redis cache for game %s: %s", game_id, e)
         return False
+
+
+def purge_game_cache(redis_client: redis.Redis, game_id: int) -> bool:
+    """Remove every cache key for a retired game partition."""
+    try:
+        prefix = f"{_CACHE_KEY_PREFIX.format(game_id=game_id)}:*"
+        keys = list(redis_client.scan_iter(match=prefix))
+        if keys:
+            redis_client.delete(*keys)
+        return True
+    except Exception as e:
+        logger.error("Error purging Redis cache for game %s: %s", game_id, e)
+        return False
