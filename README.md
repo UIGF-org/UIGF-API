@@ -18,6 +18,9 @@ Translation API for UIGF-Org, to provide fundamental i18n data for software usin
 - Dashboard refreshes use the `/admin/api` routes and return a `job_id`. The dashboard routes rely on the external Zero Trust boundary. The existing `/refresh/{game}` route continues to require `x-uigf-token` for AstrBot and other API clients.
 - The dashboard API exposes `POST /admin/api/refresh/{game}`, `GET /admin/api/refresh/{job_id}`, and `GET /admin/api/refresh/logs`. Logs can be filtered by game, status, and time range.
 - Refresh logs are stored in Redis with structured job state and are removed after `REFRESH_LOG_RETENTION_DAYS` days. The default is 15 days. Cleanup runs every `REFRESH_LOG_CLEANUP_INTERVAL_SECONDS` seconds, which defaults to one hour.
+- `REFRESH_JOB_STALE_SECONDS` controls when an active job with no heartbeat is marked interrupted. It defaults to twice `REFRESH_LOCK_TIMEOUT`, or two hours with the default lock timeout.
+- An interrupted worker is recorded as an unknown outcome. Verify the published dictionaries and translation cache before retrying that game.
+- Keep the FastAPI origin private. Apply the Cloudflare Zero Trust Access policy to both `/admin/` and `/admin/api/*`, and verify that the origin cannot be reached directly by untrusted clients. The admin routes intentionally do not implement a second login system.
 - Configure `CORS_ALLOW_ORIGINS` as a comma-separated allowlist. The default wildcard keeps the existing public behavior and disables credentialed CORS.
 - Configure database pool settings with `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_POOL_TIMEOUT`, `DB_POOL_RECYCLE`, and `DB_CONNECT_TIMEOUT`.
 

@@ -82,6 +82,7 @@ td { color: #d8e4f7; }
 .status-pill.failed { color: #ffd2d9; background: rgba(255, 138, 155, 0.13); }
 .status-pill.running, .status-pill.queued { color: #c4efff; background: rgba(116, 210, 255, 0.13); }
 .status-pill.skipped_locked { color: #ffe3a4; background: rgba(247, 198, 106, 0.13); }
+.status-pill.unknown { color: #ffd8a3; background: rgba(247, 168, 106, 0.13); }
 .result-cell { max-width: 310px; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
 .table-footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding-top: 14px; }
 footer { display: flex; justify-content: space-between; gap: 20px; padding: 4px 2px; color: var(--muted); font-size: 0.72rem; }

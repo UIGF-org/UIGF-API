@@ -10,6 +10,7 @@ const STATUS_LABELS = {
   succeeded: "成功",
   failed: "失败",
   skipped_locked: "锁定跳过",
+  unknown: "结果未知",
 };
 
 const state = {
@@ -20,6 +21,7 @@ const state = {
   displayedJobs: [],
   watchers: new Set(),
   logsRequestId: 0,
+  logsLoading: false,
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -169,6 +171,9 @@ function queryFromFilters() {
 }
 
 async function loadLogs({ append = false } = {}) {
+  if (state.logsLoading) return;
+  state.logsLoading = true;
+  if (!append) $("#next-page").disabled = true;
   const requestId = ++state.logsRequestId;
   try {
     const params = queryFromFilters();
@@ -182,6 +187,11 @@ async function loadLogs({ append = false } = {}) {
     showNotice("");
   } catch (error) {
     if (requestId === state.logsRequestId) showNotice(error.message);
+  } finally {
+    if (requestId === state.logsRequestId) {
+      state.logsLoading = false;
+      $("#next-page").disabled = !state.cursor;
+    }
   }
 }
 
@@ -243,6 +253,8 @@ async function watchJob(jobId) {
         }
       } catch (error) {
         if (error.status === 404) {
+          state.jobs.delete(jobId);
+          renderGameCards();
           showNotice(error.message);
           return;
         }

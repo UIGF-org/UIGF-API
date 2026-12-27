@@ -60,7 +60,7 @@ class FakeRedis:
             for member, score in values.items()
             if minimum <= score and (score < maximum if exclusive_maximum else score <= maximum)
         ]
-        return sorted(entries, key=lambda entry: entry[1], reverse=reverse)
+        return sorted(entries, key=lambda entry: (entry[1], entry[0]), reverse=reverse)
 
 
 class RefreshLogStoreTests(unittest.TestCase):
@@ -108,6 +108,37 @@ class RefreshLogStoreTests(unittest.TestCase):
         next_page, _ = store.list_jobs(limit=2, cursor=cursor)
         self.assertEqual([job["job_id"] for job in next_page], [third["job_id"]])
 
+    def test_cursor_retains_equal_score_jobs_and_end_bound(self):
+        redis_client = FakeRedis()
+        store = RefreshLogStore(redis_client)
+        jobs = [store.create_job("genshin") for _ in range(3)]
+        redis_client.sorted_values[REFRESH_LOG_INDEX_KEY] = {
+            jobs[0]["job_id"]: 5.0,
+            jobs[1]["job_id"]: 5.0,
+            jobs[2]["job_id"]: 5.0,
+        }
+
+        first_page, cursor = store.list_jobs(limit=2)
+        second_page, next_cursor = store.list_jobs(limit=2, cursor=cursor)
+
+        self.assertEqual(len(first_page), 2)
+        self.assertEqual(
+            {job["job_id"] for job in first_page + second_page},
+            {job["job_id"] for job in jobs},
+        )
+        self.assertEqual(len(second_page), 1)
+        self.assertIsNone(next_cursor)
+
+        redis_client.sorted_values[REFRESH_LOG_INDEX_KEY] = {
+            jobs[0]["job_id"]: 4.0,
+            jobs[1]["job_id"]: 3.0,
+            jobs[2]["job_id"]: 2.0,
+        }
+        page, cursor = store.list_jobs(limit=1)
+        bounded_page, _ = store.list_jobs(limit=1, cursor=cursor, end_timestamp=3.5)
+        self.assertEqual(page[0]["job_id"], jobs[0]["job_id"])
+        self.assertEqual(bounded_page[0]["job_id"], jobs[1]["job_id"])
+
 
     def test_reconcile_stale_jobs_marks_interrupted_work_failed(self):
         redis_client = FakeRedis()
@@ -121,7 +152,30 @@ class RefreshLogStoreTests(unittest.TestCase):
 
         reconciled = store.reconcile_stale_jobs(stale_seconds=60)
         self.assertEqual(reconciled, 1)
-        self.assertEqual(store.get_job(job["job_id"])["status"], "failed")
+        self.assertEqual(store.get_job(job["job_id"])["status"], "unknown")
+
+    def test_heartbeat_cannot_overwrite_terminal_result(self):
+        redis_client = FakeRedis()
+        store = RefreshLogStore(redis_client)
+        job = store.create_job("genshin")
+        store.update_job(
+            job["job_id"],
+            status="running",
+            worker_id="worker-1",
+            heartbeat_at=utc_now().isoformat(),
+        )
+
+        self.assertTrue(store.heartbeat_job(job["job_id"], utc_now().isoformat()))
+        self.assertTrue(
+            store.update_active_job(
+                job["job_id"],
+                "worker-1",
+                status="succeeded",
+                finished_at=utc_now().isoformat(),
+            )
+        )
+        self.assertFalse(store.heartbeat_job(job["job_id"], utc_now().isoformat()))
+        self.assertEqual(store.get_job(job["job_id"])["status"], "succeeded")
 
 
 class AdminRouteTests(unittest.TestCase):
@@ -176,6 +230,15 @@ class AdminRouteTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 404)
 
+    def test_admin_logs_reject_malformed_cursor(self):
+        with (
+            patch("main._admin_redis_client", return_value=FakeRedis()),
+            TestClient(app) as client,
+        ):
+            response = client.get("/admin/api/refresh/logs?cursor=invalid")
+
+        self.assertEqual(response.status_code, 400)
+
     def test_legacy_refresh_still_requires_token(self):
         with (
             patch("main.TOKEN", "expected-token"),
@@ -208,6 +271,7 @@ class AdminRouteTests(unittest.TestCase):
         redis_client = FakeRedis()
         store = RefreshLogStore(redis_client)
         success = store.create_job("genshin")
+        warning = store.create_job("starrail")
         failure = store.create_job("zzz")
 
         with patch("main.force_refresh_local_data", return_value={
@@ -217,16 +281,44 @@ class AdminRouteTests(unittest.TestCase):
         }):
             _run_managed_refresh_job("genshin", success["job_id"], redis_client)
 
+        with patch("main.force_refresh_local_data", return_value={
+            "status": "succeeded",
+            "item_count": 42,
+            "cache_invalidated": False,
+        }):
+            _run_managed_refresh_job("starrail", warning["job_id"], redis_client)
+
         with patch("main.force_refresh_local_data", side_effect=RuntimeError("fetch failed")):
             _run_managed_refresh_job("zzz", failure["job_id"], redis_client)
 
         success_payload = store.get_job(success["job_id"])
+        warning_payload = store.get_job(warning["job_id"])
         failure_payload = store.get_job(failure["job_id"])
         self.assertEqual(success_payload["status"], "succeeded")
         self.assertEqual(success_payload["item_count"], 42)
         self.assertTrue(success_payload["cache_invalidated"])
+        self.assertEqual(warning_payload["status"], "succeeded")
+        self.assertIn("cache invalidation", warning_payload["error_summary"])
         self.assertEqual(failure_payload["status"], "failed")
         self.assertIn("fetch failed", failure_payload["error_summary"])
+
+    def test_status_request_reconciles_stale_job(self):
+        redis_client = FakeRedis()
+        store = RefreshLogStore(redis_client)
+        job = store.create_job("genshin")
+        store.update_job(
+            job["job_id"],
+            status="running",
+            heartbeat_at=(utc_now() - timedelta(hours=3)).isoformat(),
+        )
+        with (
+            patch("main._admin_redis_client", return_value=redis_client),
+            TestClient(app) as client,
+        ):
+            response = client.get(f"/admin/api/refresh/{job['job_id']}")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "unknown")
 
 
 if __name__ == "__main__":

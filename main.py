@@ -225,11 +225,20 @@ async def _refresh_log_cleanup_loop(fastapi_app: FastAPI) -> None:
     interval_seconds = positive_int_env(
         "REFRESH_LOG_CLEANUP_INTERVAL_SECONDS", 3600
     )
+    stale_seconds = positive_int_env(
+        "REFRESH_JOB_STALE_SECONDS",
+        positive_int_env("REFRESH_LOCK_TIMEOUT", 3600) * 2,
+    )
     while True:
         await asyncio.sleep(interval_seconds)
         try:
             store = RefreshLogStore(fastapi_app.state.redis_client)
+            reconciled = await asyncio.to_thread(
+                store.reconcile_stale_jobs, stale_seconds
+            )
             removed = await asyncio.to_thread(store.cleanup_expired)
+            if reconciled:
+                logger.warning("Marked %d abandoned refresh jobs as failed", reconciled)
             if removed:
                 logger.info("Removed %d expired refresh log records", removed)
         except asyncio.CancelledError:
@@ -339,18 +348,37 @@ def _safe_update_refresh_log(redis_client, job_id: str, **fields):
     return None
 
 
+def _safe_finalize_refresh_log(redis_client, job_id: str, worker_id: str, **fields):
+    for attempt in range(3):
+        try:
+            return RefreshLogStore(redis_client).update_active_job(
+                job_id, worker_id, **fields
+            )
+        except Exception:
+            if attempt == 2:
+                logger.exception("Failed to finalize refresh log %s", job_id)
+            else:
+                logger.warning(
+                    "Retrying refresh log finalization %s after failure (%d/3)",
+                    job_id,
+                    attempt + 1,
+                )
+                time.sleep(0.2 * (2 ** attempt))
+    return False
+
+
 def _run_managed_refresh_job(game: str, job_id: str, redis_client) -> None:
     started_at = utc_now_iso()
     start_time = time.perf_counter()
     heartbeat_stop = Event()
+    worker_id = uuid.uuid4().hex
 
     def heartbeat() -> None:
         while not heartbeat_stop.wait(30):
-            _safe_update_refresh_log(
-                redis_client,
-                job_id,
-                heartbeat_at=utc_now_iso(),
-            )
+            try:
+                RefreshLogStore(redis_client).heartbeat_job(job_id, utc_now_iso())
+            except Exception:
+                logger.exception("Failed to update refresh heartbeat %s", job_id)
 
     _safe_update_refresh_log(
         redis_client,
@@ -358,6 +386,7 @@ def _run_managed_refresh_job(game: str, job_id: str, redis_client) -> None:
         status="running",
         started_at=started_at,
         heartbeat_at=started_at,
+        worker_id=worker_id,
     )
     heartbeat_thread = Thread(target=heartbeat, name=f"refresh-heartbeat-{job_id}", daemon=True)
     heartbeat_thread.start()
@@ -374,18 +403,25 @@ def _run_managed_refresh_job(game: str, job_id: str, redis_client) -> None:
         for name in ("item_count", "cache_invalidated", "error_summary"):
             if name in result:
                 fields[name] = result[name]
-        _safe_update_refresh_log(redis_client, job_id, **fields)
+        if status == "succeeded" and result.get("cache_invalidated") is False:
+            fields["error_summary"] = (
+                "Refresh completed, but cache invalidation was not confirmed"
+            )
+        if not _safe_finalize_refresh_log(redis_client, job_id, worker_id, **fields):
+            logger.warning("Refresh job %s was already reconciled before completion", job_id)
     except Exception as exc:
         logger.exception("Managed refresh failed for %s (%s)", game, job_id)
-        _safe_update_refresh_log(
+        if not _safe_finalize_refresh_log(
             redis_client,
             job_id,
+            worker_id,
             status="failed",
             finished_at=utc_now_iso(),
             heartbeat_at=utc_now_iso(),
             duration_ms=round((time.perf_counter() - start_time) * 1000, 2),
             error_summary=_refresh_error_summary(exc),
-        )
+        ):
+            logger.warning("Refresh job %s was already reconciled after failure", job_id)
     finally:
         heartbeat_stop.set()
         heartbeat_thread.join(timeout=1)
@@ -457,16 +493,12 @@ def admin_refresh_logs(
         "succeeded",
         "failed",
         "skipped_locked",
+        "unknown",
     }:
         raise HTTPException(status_code=400, detail="Refresh status not supported")
 
     redis_client = _admin_redis_client(request)
     try:
-        stale_seconds = positive_int_env(
-            "REFRESH_JOB_STALE_SECONDS",
-            positive_int_env("REFRESH_LOCK_TIMEOUT", 3600) * 2,
-        )
-        RefreshLogStore(redis_client).reconcile_stale_jobs(stale_seconds)
         items, next_cursor = RefreshLogStore(redis_client).list_jobs(
             game=game,
             status=status,
@@ -475,6 +507,8 @@ def admin_refresh_logs(
             limit=limit,
             cursor=cursor,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("Failed to read refresh logs")
         raise HTTPException(status_code=503, detail="Refresh log store is unavailable") from exc
@@ -485,7 +519,15 @@ def admin_refresh_logs(
 def admin_refresh_status(job_id: str, request: Request):
     redis_client = _admin_redis_client(request)
     try:
-        job = RefreshLogStore(redis_client).get_job(job_id)
+        store = RefreshLogStore(redis_client)
+        job = store.get_job(job_id)
+        if job and job.get("status") in {"queued", "running"}:
+            stale_seconds = positive_int_env(
+                "REFRESH_JOB_STALE_SECONDS",
+                positive_int_env("REFRESH_LOCK_TIMEOUT", 3600) * 2,
+            )
+            store.reconcile_job_if_stale(job_id, stale_seconds)
+            job = store.get_job(job_id)
     except Exception as exc:
         logger.exception("Failed to read refresh log %s", job_id)
         raise HTTPException(status_code=503, detail="Refresh log store is unavailable") from exc
