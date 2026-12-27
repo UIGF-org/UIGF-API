@@ -108,6 +108,39 @@ class RefreshLogStoreTests(unittest.TestCase):
         next_page, _ = store.list_jobs(limit=2, cursor=cursor)
         self.assertEqual([job["job_id"] for job in next_page], [third["job_id"]])
 
+    def test_cursor_retains_short_final_batch_after_filtered_limit(self):
+        redis_client = FakeRedis()
+        store = RefreshLogStore(redis_client)
+        jobs = [
+            store.create_job("genshin"),
+            store.create_job("starrail"),
+            store.create_job("starrail"),
+            store.create_job("genshin"),
+            store.create_job("genshin"),
+        ]
+        redis_client.sorted_values[REFRESH_LOG_INDEX_KEY] = {
+            jobs[0]["job_id"]: 5.0,
+            jobs[1]["job_id"]: 4.0,
+            jobs[2]["job_id"]: 3.0,
+            jobs[3]["job_id"]: 2.0,
+            jobs[4]["job_id"]: 1.0,
+        }
+        for job, game in zip(jobs, ("genshin", "starrail", "starrail", "genshin", "genshin")):
+            store.update_job(job["job_id"], game=game)
+
+        first_page, cursor = store.list_jobs(game="genshin", limit=1)
+        second_page, next_cursor = store.list_jobs(
+            game="genshin", limit=1, cursor=cursor
+        )
+        third_page, _ = store.list_jobs(
+            game="genshin", limit=1, cursor=next_cursor
+        )
+
+        self.assertEqual(first_page[0]["job_id"], jobs[0]["job_id"])
+        self.assertEqual(second_page[0]["job_id"], jobs[3]["job_id"])
+        self.assertEqual(third_page[0]["job_id"], jobs[4]["job_id"])
+
+
     def test_cursor_retains_equal_score_jobs_and_end_bound(self):
         redis_client = FakeRedis()
         store = RefreshLogStore(redis_client)
