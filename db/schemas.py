@@ -24,12 +24,12 @@ class TranslateRequest(BaseModel):
     item_name: Optional[str] = Field(
         default=None,
         description="normal 查询使用的名称。批量查询时传入 JSON 数组字符串。",
-        examples=["旅行者", '["旅行者", "派蒙"]'],
+        examples=["神里绫华", '["神里绫华", "胡桃"]'],
     )
     item_id: Optional[str] = Field(
         default=None,
         description="reverse 查询使用的条目 ID。批量查询时传入 JSON 数组字符串。",
-        examples=["10000001", '["10000001", "10000002"]'],
+        examples=["10000002", '["10000002", "10000046"]'],
     )
 
 

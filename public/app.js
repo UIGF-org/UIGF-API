@@ -53,7 +53,9 @@ function renderCatalog(games) {
 
     const time = document.createElement("p");
     time.className = "catalog-time";
-    time.textContent = `最后更新 ${formatTime(game.updated_at)}`;
+    time.textContent = game.updated_at
+      ? `更新于 ${formatTime(game.updated_at)}`
+      : "更新时间未记录";
 
     const link = document.createElement("a");
     link.className = "catalog-link";

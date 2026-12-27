@@ -6,7 +6,7 @@
     <meta name="color-scheme" content="light" />
     <title>UIGF 更新控制台</title>
     <link rel="icon" href="/public/assets/uigf-logo128.png" type="image/png" />
-    <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="styles.css?v=20261228-2" />
   </head>
   <body>
     <div class="app-shell">
@@ -27,12 +27,12 @@
         <section class="page-intro" aria-labelledby="page-title">
           <div>
             <h1 id="page-title">更新控制台</h1>
-            <p class="page-subtitle">集中执行游戏数据刷新，快速确认运行状态和发布结果。</p>
+            <p class="page-subtitle">执行数据刷新，查看任务状态和发布结果。</p>
           </div>
           <div class="intro-note">
             <span class="intro-note-label">刷新策略</span>
-            <strong>同一游戏按任务串行</strong>
-            <span>运行中的任务会自动锁定重复提交。</span>
+            <strong>同一游戏一次运行一个任务</strong>
+            <span>任务运行时不能重复提交。</span>
           </div>
         </section>
 
@@ -40,7 +40,7 @@
           <article class="metric">
             <span class="metric-label">当前运行</span>
             <strong id="running-count">0</strong>
-            <span class="metric-detail">按游戏独立调度</span>
+            <span class="metric-detail">每个游戏单独调度</span>
           </article>
           <article class="metric">
             <span class="metric-label">最近成功</span>
@@ -50,12 +50,12 @@
           <article class="metric">
             <span class="metric-label">日志保留</span>
             <strong id="log-retention">15 天</strong>
-            <span class="metric-detail">由部署配置控制</span>
+            <span class="metric-detail">按部署设置保留</span>
           </article>
           <article class="metric metric-context">
             <span class="metric-label">数据源</span>
             <strong>UIGF API</strong>
-            <span class="metric-detail">字典与校验和同步发布</span>
+            <span class="metric-detail">字典和校验和一起发布</span>
           </article>
         </section>
 
@@ -90,22 +90,22 @@
               <div class="context-item">
                 <span class="context-icon context-icon-blue">01</span>
                 <div>
-                  <strong>刷新会在后台执行</strong>
-                  <p>提交后可以继续查看日志，页面会自动跟踪任务状态。</p>
+                  <strong>刷新在后台进行</strong>
+                  <p>提交后可以继续查看日志，页面会跟踪任务状态。</p>
                 </div>
               </div>
               <div class="context-item">
                 <span class="context-icon context-icon-green">02</span>
                 <div>
-                  <strong>先校验成功状态</strong>
-                  <p>失败任务会保留错误摘要，便于定位上游或缓存问题。</p>
+                  <strong>失败会留下摘要</strong>
+                  <p>错误摘要可以帮助定位上游或缓存问题。</p>
                 </div>
               </div>
               <div class="context-item">
                 <span class="context-icon context-icon-amber">03</span>
                 <div>
-                  <strong>日志只保留配置周期</strong>
-                  <p>当前保留期为 <span id="context-retention">15 天</span>，过期记录会自动清理。</p>
+                  <strong>日志保留 <span id="context-retention">15 天</span></strong>
+                  <p>超过保留期的记录会自动清理。</p>
                 </div>
               </div>
             </div>
@@ -198,6 +198,6 @@
       <dl id="detail-fields" class="detail-fields"></dl>
     </dialog>
 
-    <script src="app.js" defer></script>
+    <script src="app.js?v=20261228-2" defer></script>
   </body>
 </html>

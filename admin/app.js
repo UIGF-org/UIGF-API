@@ -14,9 +14,9 @@ const GAME_CODES = {
 };
 
 const GAME_DESCRIPTIONS = {
-  genshin: "刷新原神本体与 Miliastra Wonderland 源数据",
-  starrail: "更新角色、光锥和本地化文本",
-  zzz: "更新角色、武器和本地化文本",
+  genshin: "更新原神和 Miliastra Wonderland 的源数据",
+  starrail: "更新崩铁文本和条目",
+  zzz: "更新绝区零文本和条目",
 };
 
 const REFRESHABLE_GAME_NAMES = new Set(["genshin", "starrail", "zzz"]);
@@ -112,7 +112,9 @@ function renderCatalog(games = state.catalog) {
 
     const updated = document.createElement("span");
     updated.className = "catalog-card-updated";
-    updated.textContent = `最后更新 ${game.updated_at ? formatTime(game.updated_at) : "暂无记录"}`;
+    updated.textContent = game.updated_at
+      ? `更新于 ${formatTime(game.updated_at)}`
+      : "更新时间未记录";
 
     const link = document.createElement("a");
     link.className = "catalog-card-link";

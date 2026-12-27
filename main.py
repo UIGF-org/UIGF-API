@@ -849,7 +849,7 @@ def identify_item_in_i18n(
     ),
     word: str = FastAPIPath(
         description="要匹配的本地化文本，可以直接使用中文或其他 Unicode 字符。",
-        examples=["旅行者"],
+        examples=["神里绫华"],
     ),
     db: Session = Depends(get_db),
 ):

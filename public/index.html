@@ -4,10 +4,10 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light" />
-    <meta name="description" content="UIGF API 本地化数据目录与接口参考" />
+    <meta name="description" content="UIGF 的游戏本地化数据接口，提供翻译查询、文本反查和字典下载" />
     <title>UIGF API · 本地化数据</title>
     <link rel="icon" href="/public/assets/uigf-logo128.png" type="image/png" />
-    <link rel="stylesheet" href="/public/styles.css" />
+    <link rel="stylesheet" href="/public/styles.css?v=20261228-2" />
   </head>
   <body>
     <div class="site-shell">
@@ -26,16 +26,16 @@
       <main>
         <section class="hero" aria-labelledby="page-title">
           <div class="hero-copy">
-            <h1 id="page-title">游戏本地化数据，直接接入。</h1>
-            <p class="hero-lede">查询翻译、反查条目、下载字典，并用校验和确认文件是否更新。</p>
+            <h1 id="page-title">UIGF 本地化数据接口</h1>
+            <p class="hero-lede">提供翻译查询、文本反查、字典下载和文件校验。</p>
             <div class="hero-actions">
               <a class="button button-primary" href="/api/v1/docs" data-docs-link>打开 API 文档</a>
               <a class="button button-ghost" href="#quickstart">查看请求示例</a>
             </div>
             <ul class="hero-facts" aria-label="接口特点">
-              <li>JSON 请求与响应</li>
-              <li>支持 13 种核心语言</li>
-              <li>公开读取接口</li>
+              <li>JSON 接口</li>
+              <li>支持 13 种语言</li>
+              <li>公开读取</li>
             </ul>
           </div>
         </section>
@@ -44,7 +44,7 @@
           <div class="section-heading">
             <div>
               <h2 id="catalog-title">数据收录</h2>
-              <p>每个数据包显示当前发布的记录数和更新时间。</p>
+              <p>下面是当前可下载的数据包。</p>
             </div>
             <span id="catalog-status" class="section-caption">正在读取…</span>
           </div>
@@ -56,8 +56,8 @@
         <section id="quickstart" class="quickstart" aria-labelledby="quickstart-title">
           <div class="section-heading">
             <div>
-              <h2 id="quickstart-title">从一个请求开始</h2>
-              <p>下面的地址可以直接复制到终端。中文路径无需手动转义。</p>
+              <h2 id="quickstart-title">常用请求</h2>
+              <p>复制示例，替换参数即可使用。</p>
             </div>
           </div>
 
@@ -70,19 +70,19 @@
                   <h3>翻译条目</h3>
                 </div>
               </div>
-              <p>使用 <code>normal</code> 按名称查 ID，使用 <code>reverse</code> 按 ID 查名称。</p>
+              <p>按名称或 ID 查询翻译结果。</p>
               <pre><code>curl -X POST https://api.uigf.org/translate \
   -H "content-type: application/json" \
   -d '{
     "type": "reverse",
     "lang": "chs",
     "game": "genshin",
-    "item_id": "10000001"
+    "item_id": "10000002"
   }'</code></pre>
               <p class="response-label">返回</p>
               <pre><code>{
-  "item_id": "10000001",
-  "item_name": "旅行者"
+  "item_id": "10000002",
+  "item_name": "神里绫华"
 }</code></pre>
             </article>
 
@@ -94,15 +94,15 @@
                   <h3>按文本反查</h3>
                 </div>
               </div>
-              <p>在所有语言中寻找完全匹配的文本，并返回命中的条目。</p>
-              <pre><code>GET /identify/genshin/旅行者</code></pre>
+              <p>输入文本，找出对应条目。</p>
+              <pre><code>GET /identify/genshin/神里绫华</code></pre>
               <pre><code>{
   "count": 1,
   "matched": [
-    { "item_id": 10000001, "matched_langs": ["chs"] }
+    { "item_id": 10000002, "matched_langs": ["chs"] }
   ]
 }</code></pre>
-              <a class="inline-link" href="/identify/genshin/旅行者">打开反查示例 <span aria-hidden="true">→</span></a>
+              <a class="inline-link" href="/identify/genshin/神里绫华">打开反查示例 <span aria-hidden="true">→</span></a>
             </article>
 
             <article class="guide-card">
@@ -113,7 +113,7 @@
                   <h3>下载字典</h3>
                 </div>
               </div>
-              <p>下载一个数据包的完整映射，或只下载指定语言。</p>
+              <p>下载完整字典，或只下载一种语言。</p>
               <pre><code>GET /dict/starrail/all.json</code></pre>
               <pre><code>{
   "chs": { "三月七": 1001 },
@@ -130,7 +130,7 @@
                   <h3>读取校验和</h3>
                 </div>
               </div>
-              <p>获取各语言字典的 MD5，用于判断本地文件是否需要更新。</p>
+              <p>比较 MD5，确认字典是否需要更新。</p>
               <pre><code>GET /md5/zzz</code></pre>
               <pre><code>{
   "all": "6f3c2e9d0c1f4a7b8e6d5c3b2a190817",
@@ -145,8 +145,8 @@
         <section id="reference" class="reference-section" aria-labelledby="reference-title">
           <div class="section-heading">
             <div>
-              <h2 id="reference-title">字段参考</h2>
-              <p>每个接口的参数、可填值和返回结构都放在同一处。</p>
+              <h2 id="reference-title">参数和返回值</h2>
+              <p>需要改参数时，展开对应接口。</p>
             </div>
           </div>
 
@@ -165,8 +165,8 @@
                   </tbody>
                 </table>
                 <div class="response-grid">
-                  <div><p class="response-label">单项返回</p><pre><code>{ "item_id": 10000001, "item_name": "旅行者" }</code></pre></div>
-                  <div><p class="response-label">批量返回</p><pre><code>{ "item_id": [10000001, 10000002] }</code></pre></div>
+                  <div><p class="response-label">单项返回</p><pre><code>{ "item_id": 10000002, "item_name": "神里绫华" }</code></pre></div>
+                  <div><p class="response-label">批量返回</p><pre><code>{ "item_id": [10000002, 10000046] }</code></pre></div>
                 </div>
               </div>
             </details>
@@ -181,8 +181,8 @@
                     <tr><th><code>word</code></th><td>要匹配的本地化文本</td><td>任意已收录文本，直接写入 URL 时保留中文即可</td></tr>
                   </tbody>
                 </table>
-                <p class="response-label">返回结构</p>
-                <pre><code>{ "count": 1, "matched": [{ "item_id": 10000001, "matched_langs": ["chs"] }] }</code></pre>
+                <p class="response-label">返回格式</p>
+                <pre><code>{ "count": 1, "matched": [{ "item_id": 10000002, "matched_langs": ["chs"] }] }</code></pre>
               </div>
             </details>
 
@@ -196,16 +196,16 @@
                     <tr><th><code>lang</code></th><td>文件语言</td><td><code>all</code> 返回全部语言，或填任一核心语言码，也可填 <code>md5</code> 获取包内校验和</td></tr>
                   </tbody>
                 </table>
-                <p class="response-label">返回结构</p>
-                <pre><code>语言文件：{ "旅行者": 10000001, "派蒙": 10000002 }
-all.json：{ "chs": { "旅行者": 10000001 }, "en": { "Traveler": 10000001 } }</code></pre>
+                <p class="response-label">返回格式</p>
+                <pre><code>语言文件：{ "神里绫华": 10000002, "胡桃": 10000046 }
+all.json：{ "chs": { "神里绫华": 10000002 }, "en": { "Kamisato Ayaka": 10000002 } }</code></pre>
               </div>
             </details>
 
             <details class="reference-item">
               <summary><span class="method method-get">GET</span><code>/md5/{game}</code><span>读取字典校验和</span></summary>
               <div class="reference-body">
-                <p><code>game</code> 使用与字典接口相同的数据包名称。返回对象的键是文件语言，值是对应 JSON 文件的 32 位十六进制 MD5。</p>
+                <p><code>game</code> 使用与字典接口相同的数据包名称。返回值按文件语言分组，每个值都是 32 位十六进制 MD5。</p>
                 <pre><code>{
   "all": "6f3c2e9d0c1f4a7b8e6d5c3b2a190817",
   "chs": "9b12a7c4e8f0d3b6c5a291847e6f0d2c",
@@ -219,8 +219,8 @@ all.json：{ "chs": { "旅行者": 10000001 }, "en": { "Traveler": 10000001 } }<
         <section class="note-section" aria-labelledby="note-title">
           <h2 id="note-title">关于数据包</h2>
           <div class="note-copy">
-            <p>原神和 Miliastra Wonderland 分别提供独立数据包。<code>genshinfull</code> 是请求时组合的虚拟包，不会出现在数据目录卡片中。</p>
-            <p>完整的可执行接口定义仍可在 <a href="/api/v1/docs" data-docs-link>OpenAPI 文档</a> 中查看。</p>
+            <p>原神与 Miliastra Wonderland 分开提供字典。<code>genshinfull</code> 会在请求时合并两者。</p>
+            <p>参数的完整定义见 <a href="/api/v1/docs" data-docs-link>OpenAPI 文档</a>。</p>
           </div>
         </section>
       </main>
@@ -230,6 +230,6 @@ all.json：{ "chs": { "旅行者": 10000001 }, "en": { "Traveler": 10000001 } }<
         <span id="footer-updated">统计更新时间将在加载后显示</span>
       </footer>
     </div>
-    <script src="/public/app.js" defer></script>
+    <script src="/public/app.js?v=20261228-2" defer></script>
   </body>
 </html>
