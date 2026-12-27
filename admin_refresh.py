@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import base64
 import json
 import os
 import uuid
@@ -35,6 +36,23 @@ def positive_int_env(name: str, default: int) -> int:
 
 def _job_key(job_id: str) -> str:
     return f"{REFRESH_LOG_KEY_PREFIX}{job_id}"
+
+
+def _encode_cursor(score: float) -> str:
+    payload = json.dumps({"score": score}, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def _decode_cursor(cursor: str | None) -> float | None:
+    if not cursor:
+        return None
+    try:
+        padding = "=" * (-len(cursor) % 4)
+        payload = json.loads(base64.urlsafe_b64decode((cursor + padding).encode("ascii")))
+        score = float(payload["score"])
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
+        raise ValueError("Invalid refresh log cursor")
+    return score
 
 
 class RefreshLogStore:
@@ -98,12 +116,15 @@ class RefreshLogStore:
         start_timestamp: float | None = None,
         end_timestamp: float | None = None,
         limit: int = 50,
-        cursor: int = 0,
-    ) -> tuple[list[dict[str, Any]], int | None]:
+        cursor: str | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None]:
         minimum = start_timestamp if start_timestamp is not None else "-inf"
-        maximum = end_timestamp if end_timestamp is not None else "+inf"
-        offset = max(cursor, 0)
+        cursor_score = _decode_cursor(cursor)
+        maximum = f"({cursor_score}" if cursor_score is not None else (
+            end_timestamp if end_timestamp is not None else "+inf"
+        )
         page_size = max(limit * 4, 50)
+        offset = 0
         items: list[dict[str, Any]] = []
 
         while len(items) < limit:
@@ -118,7 +139,9 @@ class RefreshLogStore:
             if not entries:
                 return items, None
             offset += len(entries)
-            for member, _score in entries:
+            last_score = None
+            for member, score in entries:
+                last_score = float(score)
                 if isinstance(member, bytes):
                     member = member.decode("utf-8")
                 job = self.get_job(str(member))
@@ -131,10 +154,15 @@ class RefreshLogStore:
                 items.append(job)
                 if len(items) >= limit:
                     break
+            if len(items) >= limit:
+                # The score boundary prevents newly inserted jobs from
+                # reappearing on the next page. An extra request is harmless
+                # when this batch ended exactly at the end of the index.
+                return items, _encode_cursor(last_score) if len(entries) == page_size else None
             if len(entries) < page_size:
                 return items, None
 
-        return items, offset
+        return items, _encode_cursor(last_score) if last_score is not None else None
 
     def cleanup_expired(self, now: datetime | None = None) -> int:
         now = now or utc_now()
