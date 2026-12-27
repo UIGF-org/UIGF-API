@@ -22,7 +22,7 @@ RUN --mount=type=cache,target=/root/.cache/pip,id=pip-cache \
 
 # Run PyInstaller to create a single executable
 RUN --mount=type=cache,target=/root/.cache/pip,id=pip-cache \
-    pyinstaller -F main.py
+    pyinstaller -F --add-data "admin:admin" main.py
 
 
 # Runtime stage
