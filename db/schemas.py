@@ -2,7 +2,7 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
-from api_config import ACCEPTED_LANGUAGES
+from api_config import LanguageCode
 
 
 # ------------------------------------------------------------------------
@@ -13,7 +13,7 @@ class TranslateRequest(BaseModel):
         description="查询方向。reverse 用 item_id 查名称，normal 用 item_name 查 ID。",
         examples=["reverse"],
     )
-    lang: Literal[*ACCEPTED_LANGUAGES] = Field(
+    lang: LanguageCode = Field(
         description="语言代码，可使用短代码或对应的区域代码。",
         examples=["chs"],
     )

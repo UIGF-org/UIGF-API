@@ -1,17 +1,17 @@
-import inspect
 import hashlib
+import inspect
 import json
-import os
 import unittest
 from unittest.mock import Mock, patch
 
 import pytest
+from fastapi.responses import Response
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-from api_config import READABLE_GAMES, game_name_id_map
+from api_config import CORE_LANGUAGES, READABLE_GAMES, game_name_id_map
 from db.models import I18nDict
 from db.schemas import TranslateRequest
 from main import (
@@ -48,6 +48,14 @@ class ApiContractTests(unittest.TestCase):
             )
             self.assertEqual(request.game, game)
 
+        regional_request = TranslateRequest(
+            type="normal",
+            lang="en-us",
+            game="genshin",
+            item_name="测试",
+        )
+        self.assertEqual(regional_request.lang, "en-us")
+
     def test_database_routes_are_sync_for_sync_sqlalchemy(self):
         self.assertFalse(inspect.iscoroutinefunction(translate))
         self.assertFalse(inspect.iscoroutinefunction(identify_item_in_i18n))
@@ -58,6 +66,48 @@ class ApiContractTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"status": "ok"})
+
+    def test_openapi_hides_admin_routes_and_enumerates_game_paths(self):
+        with TestClient(app) as client:
+            schema = client.get("/openapi.json").json()
+
+        self.assertTrue(schema["paths"])
+        self.assertFalse(any(path.startswith("/admin") for path in schema["paths"]))
+        tags = {
+            tag
+            for operations in schema["paths"].values()
+            for operation in operations.values()
+            for tag in operation.get("tags", [])
+        }
+        self.assertNotIn("admin", tags)
+
+        readable_games = ["genshin", "starrail", "zzz", "ugc", "genshinfull"]
+        refreshable_games = ["genshin", "starrail", "zzz"]
+        self.assertEqual(
+            schema["components"]["schemas"]["ReadableGame"]["enum"],
+            readable_games,
+        )
+        self.assertEqual(
+            schema["components"]["schemas"]["RefreshableGame"]["enum"],
+            refreshable_games,
+        )
+        self.assertEqual(
+            schema["components"]["schemas"]["LanguageCode"]["enum"],
+            CORE_LANGUAGES,
+        )
+        self.assertEqual(
+            schema["components"]["schemas"]["DictionaryLanguage"]["enum"],
+            [*CORE_LANGUAGES, "all", "md5"],
+        )
+        for regional_code in ("zh-cn", "en-us"):
+            self.assertNotIn(
+                regional_code,
+                schema["components"]["schemas"]["LanguageCode"]["enum"],
+            )
+            self.assertNotIn(
+                regional_code,
+                schema["components"]["schemas"]["DictionaryLanguage"]["enum"],
+            )
 
     def test_root_serves_public_homepage(self):
         with patch("main.DOCS_URL", "/custom/docs"), TestClient(app) as client:
@@ -158,6 +208,20 @@ class ApiContractTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 403)
 
+    def test_dictionary_keeps_regional_language_alias_compatibility(self):
+        with (
+            patch("main.os.path.exists", return_value=True),
+            patch(
+                "main.FileResponse",
+                return_value=Response(content=b"{}"),
+            ) as file_response,
+            TestClient(app) as client,
+        ):
+            response = client.get("/dict/zzz/en-us.json")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(file_response.call_args.kwargs["path"], "dict/zzz/en.json")
+
     def test_unpublished_genshin_package_dictionary_is_not_created_lazily(self):
         with (
             patch("main.os.path.exists", return_value=False),
@@ -174,13 +238,6 @@ class ApiContractTests(unittest.TestCase):
             self.assertEqual(response.status_code, 404)
             self.assertIn("refresh/genshin", response.json()["detail"])
         session_local.assert_called_once()
-
-    def test_sentry_debug_is_hidden_without_debug_mode(self):
-        with patch.dict(os.environ, {"DEBUG": "0"}, clear=False):
-            with TestClient(app) as client:
-                response = client.get("/sentry-debug")
-
-        self.assertEqual(response.status_code, 404)
 
     def test_translation_contract_handles_duplicate_names_deterministically(self):
         engine = create_engine(

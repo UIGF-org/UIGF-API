@@ -9,6 +9,7 @@ import uuid
 from contextlib import asynccontextmanager
 from collections import OrderedDict
 from datetime import datetime, timezone
+from enum import Enum
 from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -16,7 +17,6 @@ from threading import Event, Lock, RLock, Thread
 from typing import Dict, Generator, Optional
 
 import redis
-import sentry_sdk
 import uvicorn
 from fastapi import (
     BackgroundTasks,
@@ -31,8 +31,6 @@ from fastapi import Path as FastAPIPath
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
-from sentry_sdk.integrations.fastapi import FastApiIntegration
-from sentry_sdk.integrations.starlette import StarletteIntegration
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
@@ -42,15 +40,17 @@ from api_config import (
     CORE_LANGUAGES,
     API_VERSION,
     CORS_ALLOW_ORIGINS,
+    DictionaryLanguage,
     DOCS_URL,
     GENSHIN_ALL_PACKAGES,
     GENSHIN_DATA_PACKAGES,
     LANGUAGE_PAIRS,
     LEGACY_VIRTUAL_GAME_IDS,
+    ReadableGame,
+    RefreshableGame,
     READABLE_GAMES,
     REFRESHABLE_GAMES,
     VIRTUAL_GAMES,
-    SENTRY_FULL_URL,
     TOKEN,
     game_name_id_map,
 )
@@ -66,42 +66,12 @@ from fetcher import (
 )
 
 # ---------------------------------------------------------------------
-# SENTRY
-# ---------------------------------------------------------------------
-if SENTRY_FULL_URL:
-
-    def _before_send(event, hint):
-        exc_info = hint.get("exc_info")
-        if exc_info:
-            exc_type, exc_value, _ = exc_info
-            # Ignore expected client‑side errors (HTTP 4xx)
-            if isinstance(exc_value, HTTPException) and exc_value.status_code < 500:
-                return None
-        return event
-
-
-    sentry_sdk.init(
-        dsn=SENTRY_FULL_URL,
-        send_default_pii=os.getenv("SENTRY_SEND_DEFAULT_PII", "0") == "1",
-        integrations=[
-            StarletteIntegration(
-                transaction_style="url",
-                failed_request_status_codes={403, *range(500, 599)},
-            ),
-            FastApiIntegration(
-                transaction_style="url",
-                failed_request_status_codes={403, *range(500, 599)},
-            ),
-        ],
-        before_send=_before_send,
-        profiles_sample_rate=1.0,
-        ignore_errors=[HTTPException],  # extra belt‑and‑suspenders
-    )
-
-
-# ---------------------------------------------------------------------
 # HELPERS
 # ---------------------------------------------------------------------
+def _enum_value(value: str | Enum) -> str:
+    return value.value if isinstance(value, Enum) else value
+
+
 def get_game_id_by_name(name: str) -> Optional[int]:
     return game_name_id_map.get(name)
 
@@ -564,7 +534,7 @@ async def admin_dashboard_redirect():
     return RedirectResponse(url="/admin/")
 
 
-@app.get("/admin/api/games", tags=["admin"])
+@app.get("/admin/api/games", tags=["admin"], include_in_schema=False)
 def admin_games():
     games = {
         **game_name_id_map,
@@ -583,7 +553,12 @@ def admin_games():
     }
 
 
-@app.post("/admin/api/refresh/{game}", status_code=202, tags=["admin"])
+@app.post(
+    "/admin/api/refresh/{game}",
+    status_code=202,
+    tags=["admin"],
+    include_in_schema=False,
+)
 def admin_start_refresh(
     game: str,
     background_tasks: BackgroundTasks,
@@ -615,7 +590,7 @@ def admin_start_refresh(
     )
 
 
-@app.get("/admin/api/refresh/logs", tags=["admin"])
+@app.get("/admin/api/refresh/logs", tags=["admin"], include_in_schema=False)
 def admin_refresh_logs(
     request: Request,
     game: Optional[str] = Query(default=None),
@@ -655,7 +630,7 @@ def admin_refresh_logs(
     return {"items": items, "next_cursor": str(next_cursor) if next_cursor is not None else None}
 
 
-@app.get("/admin/api/refresh/{job_id}", tags=["admin"])
+@app.get("/admin/api/refresh/{job_id}", tags=["admin"], include_in_schema=False)
 def admin_refresh_status(job_id: str, request: Request):
     redis_client = _admin_redis_client(request)
     try:
@@ -843,7 +818,7 @@ def translate(request_data: TranslateRequest, request: Request, db: Session = De
     tags=["translate"],
 )
 def identify_item_in_i18n(
-    game: str = FastAPIPath(
+    game: ReadableGame = FastAPIPath(
         description="数据包名称，例如 genshin、ugc 或 genshinfull。",
         examples=["genshin"],
     ),
@@ -853,6 +828,7 @@ def identify_item_in_i18n(
     ),
     db: Session = Depends(get_db),
 ):
+    game = _enum_value(game)
     game_ids = _game_ids_for_read(game)
     if not game_ids:
         raise HTTPException(status_code=404, detail="Game not supported")
@@ -894,15 +870,16 @@ def identify_item_in_i18n(
     tags=["dictionary"],
 )
 def download_language_dict_json(
-    game: str = FastAPIPath(
+    game: ReadableGame = FastAPIPath(
         description="数据包名称，例如 genshin、ugc、starrail、zzz 或 genshinfull。",
         examples=["starrail"],
     ),
-    lang: str = FastAPIPath(
+    lang: DictionaryLanguage = FastAPIPath(
         description="语言代码，也可以是 all 下载完整包，或 md5 下载校验和。",
         examples=["all"],
     ),
 ):
+    game = _enum_value(game)
     if not _is_supported_game(game):
         raise HTTPException(status_code=403, detail="Game not supported")
 
@@ -1212,7 +1189,8 @@ def _finalize_artifacts(backups: dict[str, str | None]) -> None:
 
 # ---------- source metadata ------------------------------------------
 @app.get("/source/{game}", tags=["source"])
-def source_metadata(game: str):
+def source_metadata(game: ReadableGame):
+    game = _enum_value(game)
     if not _is_supported_game(game):
         raise HTTPException(status_code=403, detail="Game not supported")
     file_path = os.path.join("dict", game, "source.json")
@@ -1224,11 +1202,12 @@ def source_metadata(game: str):
 # ---------- refresh ---------------------------------------------------
 @app.get("/refresh/{game}", tags=["refresh"])
 def refresh(
-        game: str,
+        game: RefreshableGame,
         background_tasks: BackgroundTasks,
         request: Request,
         x_uigf_token: str = Header(None),
 ):
+    game = _enum_value(game)
     if game not in REFRESHABLE_GAMES:
         raise HTTPException(status_code=403, detail="Game name not accepted")
     if not TOKEN:
@@ -1482,11 +1461,12 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
 )
 def get_checksum(
     background_tasks: BackgroundTasks,
-    game: str = FastAPIPath(
+    game: ReadableGame = FastAPIPath(
         description="要读取校验和的数据包名称，例如 zzz 或 genshinfull。",
         examples=["zzz"],
     ),
 ):
+    game = _enum_value(game)
     if not _is_supported_game(game):
         raise HTTPException(status_code=403, detail="Game name not accepted")
     if game == "genshinfull":
@@ -1540,14 +1520,6 @@ def make_checksum(game: str):
         md5_dict_cache[g] = checksum
         _write_json_atomically(os.path.join(dict_path, "md5.json"), checksum)
     return True
-
-
-# ---------- debug -----------------------------------------------------
-@app.get("/sentry-debug")
-async def trigger_error():
-    if os.getenv("DEBUG") != "1":
-        raise HTTPException(status_code=404, detail="Not found")
-    1 / 0  # deliberate ZeroDivisionError to test Sentry
 
 
 # Keep the static dashboard mount after API routes so /admin/api/* routes win.
