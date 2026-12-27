@@ -166,7 +166,9 @@ class RefreshLogStore:
             offset += len(entries)
             last_cursor = None
             reached_limit = False
+            examined_entries = 0
             for member, score in entries:
+                examined_entries += 1
                 if isinstance(member, bytes):
                     member = member.decode("utf-8")
                 score = float(score)
@@ -191,7 +193,9 @@ class RefreshLogStore:
                     reached_limit = True
                     break
             if reached_limit:
-                has_unread_entries = len(entries) == page_size or len(items) < len(entries)
+                has_unread_entries = (
+                    examined_entries < len(entries) or len(entries) == page_size
+                )
                 return (
                     items,
                     _encode_cursor(*last_cursor) if has_unread_entries and last_cursor else None,
