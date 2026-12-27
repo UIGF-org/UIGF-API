@@ -6,6 +6,18 @@ const GAME_LABELS = {
   zzz: "绝区零",
 };
 
+const GAME_CODES = {
+  genshin: "GENSHIN",
+  starrail: "STAR RAIL",
+  zzz: "ZENLESS",
+};
+
+const GAME_DESCRIPTIONS = {
+  genshin: "刷新原神本体与千星奇遇源数据",
+  starrail: "更新角色、光锥和本地化文本",
+  zzz: "更新角色、武器和本地化文本",
+};
+
 const REFRESHABLE_GAME_NAMES = new Set(["genshin", "starrail", "zzz"]);
 
 const STATUS_LABELS = {
@@ -41,14 +53,14 @@ function isRefreshableGame(game) {
 }
 
 function formatTime(value) {
-  if (!value) return "—";
+  if (!value) return "未记录";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
   return date.toLocaleString("zh-CN", { hour12: false });
 }
 
 function formatDuration(milliseconds) {
-  if (milliseconds === null || milliseconds === undefined) return "—";
+  if (milliseconds === null || milliseconds === undefined) return "未记录";
   if (milliseconds < 1000) return `${Math.round(milliseconds)} ms`;
   return `${(milliseconds / 1000).toFixed(1)} s`;
 }
@@ -84,20 +96,28 @@ function renderGameCards() {
     card.className = `game-card${currentJob ? " is-running" : ""}`;
     const head = document.createElement("div");
     head.className = "game-card-head";
+    const identity = document.createElement("div");
+    const kicker = document.createElement("span");
+    kicker.className = "game-card-kicker";
+    kicker.textContent = GAME_CODES[game.name] || game.name.toUpperCase();
     const name = document.createElement("strong");
     name.className = "game-name";
     name.textContent = gameLabel(game.name);
+    identity.append(kicker, name);
     const stateText = document.createElement("span");
     stateText.className = `game-state${currentJob ? " running" : ""}`;
     stateText.textContent = currentJob ? STATUS_LABELS[currentJob.status] : "准备就绪";
-    head.append(name, stateText);
+    head.append(identity, stateText);
+    const meta = document.createElement("p");
+    meta.className = "game-card-meta";
+    meta.textContent = GAME_DESCRIPTIONS[game.name] || "执行数据刷新任务";
     const button = document.createElement("button");
     button.className = "button button-primary";
     button.type = "button";
     button.textContent = currentJob ? "刷新进行中" : "开始刷新";
     button.disabled = Boolean(currentJob);
     button.addEventListener("click", () => openConfirm(game.name));
-    card.append(head, button);
+    card.append(head, meta, button);
     grid.append(card);
   }
   $("#running-count").textContent = [...state.jobs.values()].filter(
@@ -140,7 +160,7 @@ function renderLogs(items, append = false) {
     const durationCell = document.createElement("td");
     durationCell.textContent = formatDuration(job.duration_ms);
     const countCell = document.createElement("td");
-    countCell.textContent = job.item_count ?? "—";
+    countCell.textContent = job.item_count ?? "未记录";
     const resultCell = document.createElement("td");
     resultCell.className = "result-cell";
     const detailButton = document.createElement("button");
@@ -153,7 +173,7 @@ function renderLogs(items, append = false) {
     row.append(gameCell, statusCell, timeCell, durationCell, countCell, resultCell);
     tbody.append(row);
   }
-  $("#log-count").textContent = state.displayedJobs.length ? `显示 ${state.displayedJobs.length} 条` : "—";
+  $("#log-count").textContent = state.displayedJobs.length ? `显示 ${state.displayedJobs.length} 条` : "暂无记录";
   renderGameCards();
   for (const job of state.displayedJobs) {
     if (["queued", "running"].includes(job.status)) startWatching(job.job_id);
@@ -168,7 +188,7 @@ function updateSuccessSummary(items) {
       if (!current) return job;
       return new Date(job.finished_at) > new Date(current.finished_at) ? job : current;
     }, null);
-  $("#success-count").textContent = latest ? formatTime(latest.finished_at) : "—";
+  $("#success-count").textContent = latest ? formatTime(latest.finished_at) : "暂无记录";
 }
 
 function queryFromFilters() {
@@ -290,10 +310,10 @@ function openDetail(job) {
     ["开始时间", formatTime(job.started_at)],
     ["结束时间", formatTime(job.finished_at)],
     ["耗时", formatDuration(job.duration_ms)],
-    ["更新条目", job.item_count ?? "—"],
-    ["分包条目", job.package_item_counts ? JSON.stringify(job.package_item_counts) : "—"],
-    ["缓存处理", job.cache_invalidated === null ? "—" : job.cache_invalidated ? "已刷新" : "未刷新"],
-    ["错误摘要", job.error_summary || "—"],
+    ["更新条目", job.item_count ?? "未记录"],
+    ["分包条目", job.package_item_counts ? JSON.stringify(job.package_item_counts) : "未记录"],
+    ["缓存处理", job.cache_invalidated === null ? "未记录" : job.cache_invalidated ? "已刷新" : "未刷新"],
+    ["错误摘要", job.error_summary || "无"],
   ];
   for (const [label, value] of values) {
     const dt = document.createElement("dt");
