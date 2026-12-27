@@ -5,13 +5,14 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light" />
     <title>UIGF 更新控制台</title>
+    <link rel="icon" href="/public/assets/uigf-logo128.png" type="image/png" />
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
     <div class="app-shell">
       <header class="app-header">
         <a class="brand" href="/admin/" aria-label="UIGF Operations">
-          <span class="brand-mark">U</span>
+          <img class="brand-mark" src="/public/assets/uigf-logo128.png" alt="UIGF" />
           <span class="brand-name">UIGF</span>
           <span class="brand-divider">/</span>
           <span class="brand-section">Operations</span>
@@ -25,7 +26,6 @@
       <main>
         <section class="page-intro" aria-labelledby="page-title">
           <div>
-            <p class="eyebrow">DATA OPERATIONS</p>
             <h1 id="page-title">更新控制台</h1>
             <p class="page-subtitle">集中执行游戏数据刷新，快速确认运行状态和发布结果。</p>
           </div>
@@ -62,10 +62,8 @@
         <section class="panel catalog-panel" aria-labelledby="catalog-title">
           <div class="panel-heading">
             <div>
-              <p class="eyebrow">DATA CATALOG</p>
               <h2 id="catalog-title">数据收录</h2>
             </div>
-            <span class="panel-caption">公开首页与此处使用同一统计接口</span>
           </div>
           <div id="catalog-grid" class="catalog-grid" aria-live="polite">
             <p class="empty">正在加载数据收录信息…</p>
@@ -76,10 +74,8 @@
           <section class="panel refresh-panel" aria-labelledby="refresh-title">
             <div class="panel-heading">
               <div>
-                <p class="eyebrow">REFRESH JOBS</p>
                 <h2 id="refresh-title">数据刷新</h2>
               </div>
-              <span class="panel-caption">选择一个游戏开始任务</span>
             </div>
             <div id="game-grid" class="game-grid" aria-live="polite"></div>
           </section>
@@ -87,7 +83,6 @@
           <aside class="panel context-panel" aria-labelledby="context-title">
             <div class="panel-heading">
               <div>
-                <p class="eyebrow">RUNBOOK</p>
                 <h2 id="context-title">运行提示</h2>
               </div>
             </div>
@@ -120,7 +115,6 @@
         <section class="panel log-panel" aria-labelledby="log-title">
           <div class="panel-heading log-heading">
             <div>
-              <p class="eyebrow">REFRESH LOG</p>
               <h2 id="log-title">运行日志</h2>
             </div>
             <button id="reload-logs" class="button button-ghost" type="button">刷新列表</button>

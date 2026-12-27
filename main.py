@@ -27,6 +27,7 @@ from fastapi import (
     Query,
     Request,
 )
+from fastapi import Path as FastAPIPath
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -56,7 +57,7 @@ from api_config import (
 from base_logger import logger
 from db import crud, models
 from db.mysql_db import SessionLocal
-from db.schemas import TranslateRequest, TranslateResponse
+from db.schemas import IdentifyResponse, TranslateRequest, TranslateResponse
 from fetcher import (
     FetchResult,
     fetch_genshin_updates,
@@ -350,7 +351,7 @@ app = FastAPI(
     summary="Supporting localization API for UIGF‑Org",
     description=(
         "This API provides localization support for various games. "
-        "Se[UIGF‑Org](https://github.com/UIGF-org) for details."
+        "See [UIGF-Org](https://github.com/UIGF-org) for details."
     ),
     version=API_VERSION,
     docs_url=DOCS_URL,
@@ -676,7 +677,17 @@ def admin_refresh_status(job_id: str, request: Request):
 
 
 # ---------- translate -------------------------------------------------
-@app.post("/translate", response_model=TranslateResponse, tags=["translate"])
+@app.post(
+    "/translate",
+    response_model=TranslateResponse,
+    response_description="匹配到的条目 ID 或本地化名称。",
+    summary="翻译条目",
+    description=(
+        "使用 type=normal 按名称查询条目 ID，或使用 type=reverse 按条目 ID "
+        "查询本地化名称。item_name 和 item_id 支持单值或 JSON 数组字符串。"
+    ),
+    tags=["translate"],
+)
 def translate(request_data: TranslateRequest, request: Request, db: Session = Depends(get_db)):
     lang = request_data.lang.lower()
     if lang not in CORE_LANGUAGES:
@@ -824,8 +835,24 @@ def translate(request_data: TranslateRequest, request: Request, db: Session = De
 
 
 # ---------- identify --------------------------------------------------
-@app.get("/identify/{game}/{word}", tags=["translate"])
-def identify_item_in_i18n(game: str, word: str, db: Session = Depends(get_db)):
+@app.get(
+    "/identify/{game}/{word}",
+    response_model=IdentifyResponse,
+    response_description="命中的条目及其匹配语言。",
+    summary="按文本反查条目",
+    tags=["translate"],
+)
+def identify_item_in_i18n(
+    game: str = FastAPIPath(
+        description="数据包名称，例如 genshin、ugc 或 genshinfull。",
+        examples=["genshin"],
+    ),
+    word: str = FastAPIPath(
+        description="要匹配的本地化文本，可以直接使用中文或其他 Unicode 字符。",
+        examples=["旅行者"],
+    ),
+    db: Session = Depends(get_db),
+):
     game_ids = _game_ids_for_read(game)
     if not game_ids:
         raise HTTPException(status_code=404, detail="Game not supported")
@@ -860,8 +887,22 @@ def identify_item_in_i18n(game: str, word: str, db: Session = Depends(get_db)):
 
 
 # ---------- dict download --------------------------------------------
-@app.get("/dict/{game}/{lang}.json", tags=["dictionary"])
-def download_language_dict_json(game: str, lang: str):
+@app.get(
+    "/dict/{game}/{lang}.json",
+    response_description="字典 JSON 对象。语言文件为文本到条目 ID 的映射，all.json 为语言到映射的对象。",
+    summary="下载字典",
+    tags=["dictionary"],
+)
+def download_language_dict_json(
+    game: str = FastAPIPath(
+        description="数据包名称，例如 genshin、ugc、starrail、zzz 或 genshinfull。",
+        examples=["starrail"],
+    ),
+    lang: str = FastAPIPath(
+        description="语言代码，也可以是 all 下载完整包，或 md5 下载校验和。",
+        examples=["all"],
+    ),
+):
     if not _is_supported_game(game):
         raise HTTPException(status_code=403, detail="Game not supported")
 
@@ -1433,8 +1474,19 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
         local_lock.release()
 
 # ---------- checksum --------------------------------------------------
-@app.get("/md5/{game}", tags=["checksum"])
-def get_checksum(game: str, background_tasks: BackgroundTasks):
+@app.get(
+    "/md5/{game}",
+    response_description="以文件语言为键、MD5 字符串为值的 JSON 对象。",
+    summary="读取字典校验和",
+    tags=["checksum"],
+)
+def get_checksum(
+    background_tasks: BackgroundTasks,
+    game: str = FastAPIPath(
+        description="要读取校验和的数据包名称，例如 zzz 或 genshinfull。",
+        examples=["zzz"],
+    ),
+):
     if not _is_supported_game(game):
         raise HTTPException(status_code=403, detail="Game name not accepted")
     if game == "genshinfull":

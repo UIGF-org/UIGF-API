@@ -8,13 +8,13 @@ const GAME_LABELS = {
 
 const GAME_CODES = {
   genshin: "GENSHIN",
-  ugc: "THOUSAND STARS",
+  ugc: "Miliastra Wonderland",
   starrail: "STAR RAIL",
   zzz: "ZENLESS",
 };
 
 const GAME_DESCRIPTIONS = {
-  genshin: "刷新原神本体与千星奇遇源数据",
+  genshin: "刷新原神本体与 Miliastra Wonderland 源数据",
   starrail: "更新角色、光锥和本地化文本",
   zzz: "更新角色、武器和本地化文本",
 };
@@ -94,10 +94,7 @@ function renderCatalog(games = state.catalog) {
     const code = document.createElement("span");
     code.className = "catalog-card-code";
     code.textContent = GAME_CODES[game.name] || game.name.toUpperCase();
-    const badge = document.createElement("span");
-    badge.className = "catalog-card-badge";
-    badge.textContent = "已收录";
-    head.append(code, badge);
+    head.append(code);
 
     const name = document.createElement("strong");
     name.className = "catalog-card-name";
@@ -111,7 +108,7 @@ function renderCatalog(games = state.catalog) {
 
     const countLabel = document.createElement("span");
     countLabel.className = "catalog-card-count-label";
-    countLabel.textContent = "条独立 item_id 记录";
+    countLabel.textContent = "条记录";
 
     const updated = document.createElement("span");
     updated.className = "catalog-card-updated";

@@ -36,7 +36,7 @@ Translation API for UIGF-Org, to provide fundamental i18n data for software usin
 The translation, identify, dictionary, and checksum endpoints accept these Genshin package IDs:
 
 - `genshin` (`game_id=1`) contains Genshin Impact characters and weapons from `Avatar/*` and `Weapon.json`.
-- `ugc` (`game_id=4`) contains Thousand Stars Encounter entries from `BeyondItem.json`.
+- `ugc` (`game_id=4`) contains Miliastra Wonderland entries from `BeyondItem.json`.
 - `genshinfull` is a virtual package that combines `genshin` and `ugc` at request time.
 
 The existing `game_id` values for `genshin`, `starrail`, and `zzz` remain unchanged. Only `game_id=1` and `game_id=4` store Genshin data. `ugc` and `genshinfull` are read-only package IDs. Use `/refresh/genshin` to fetch the source ZIP once and update the two persisted packages. The refresh endpoint does not accept `ugc` or `genshinfull` as independent refresh targets.

@@ -7,7 +7,7 @@ const FALLBACK_LABELS = {
 
 const FALLBACK_CODES = {
   genshin: "GENSHIN",
-  ugc: "THOUSAND STARS",
+  ugc: "Miliastra Wonderland",
   starrail: "STAR RAIL",
   zzz: "ZENLESS",
 };
@@ -38,10 +38,7 @@ function renderCatalog(games) {
     const code = document.createElement("span");
     code.className = "catalog-code";
     code.textContent = FALLBACK_CODES[game.name] || game.name.toUpperCase();
-    const badge = document.createElement("span");
-    badge.className = "catalog-badge";
-    badge.textContent = "已收录";
-    head.append(code, badge);
+    head.append(code);
 
     const name = document.createElement("h3");
     name.textContent = game.label || FALLBACK_LABELS[game.name] || game.name;
@@ -52,7 +49,7 @@ function renderCatalog(games) {
 
     const countLabel = document.createElement("span");
     countLabel.className = "catalog-count-label";
-    countLabel.textContent = "条独立 item_id 记录";
+    countLabel.textContent = "条记录";
 
     const time = document.createElement("p");
     time.className = "catalog-time";
@@ -93,7 +90,9 @@ loadCatalog().catch((error) => {
   grid.replaceChildren();
   const message = document.createElement("p");
   message.className = "loading-card is-error";
-  message.textContent = error.message || "统计暂时无法读取，请稍后重试。";
+  message.textContent = error.message === "Dictionary statistics are unavailable"
+    ? "统计暂时无法读取，请稍后重试。"
+    : (error.message || "统计暂时无法读取，请稍后重试。");
   grid.append(message);
   $("#catalog-status").textContent = "暂时不可用";
 });

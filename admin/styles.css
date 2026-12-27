@@ -43,7 +43,7 @@ button:disabled { cursor: not-allowed; opacity: 0.6; }
 .app-shell { width: min(1360px, calc(100% - 48px)); margin: 0 auto; padding: 22px 0 28px; }
 .app-header { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 0 0 18px; border-bottom: 1px solid var(--line); }
 .brand { display: inline-flex; align-items: center; gap: 9px; color: var(--ink); text-decoration: none; }
-.brand-mark { display: inline-grid; width: 28px; height: 28px; place-items: center; border-radius: 7px; color: #fff; background: var(--accent); font-size: 0.9rem; font-weight: 800; }
+.brand-mark { display: block; width: 32px; height: 32px; border-radius: 8px; object-fit: cover; }
 .brand-name { font-size: 0.94rem; font-weight: 750; letter-spacing: 0.08em; }
 .brand-divider { color: var(--muted-soft); }
 .brand-section { color: var(--muted); font-size: 0.82rem; letter-spacing: 0.02em; }
