@@ -19,7 +19,7 @@
           </span>
         </a>
         <nav class="site-nav" aria-label="主要链接">
-          <a href="/api/v1/docs">API 文档</a>
+          <a href="/api/v1/docs" data-docs-link>API 文档</a>
           <a href="#quickstart">快速开始</a>
         </nav>
       </header>
@@ -31,7 +31,7 @@
             <h1 id="page-title">一份清晰的本地化数据入口。</h1>
             <p class="hero-lede">查看当前收录规模，按需获取翻译、反查、字典和校验和数据。</p>
             <div class="hero-actions">
-              <a class="button button-primary" href="/api/v1/docs">打开 API 文档</a>
+              <a class="button button-primary" href="/api/v1/docs" data-docs-link>打开 API 文档</a>
               <a class="button button-ghost" href="#quickstart">查看接口样例</a>
             </div>
           </div>
@@ -73,20 +73,20 @@
                   <h3>翻译条目</h3>
                 </div>
               </div>
-              <p>按游戏、语言和条目 ID 查询本地化名称。</p>
-              <pre><code>curl -X POST https://api.uigf.org/translate \
-  -H "content-type: application/json" \
-  -d '{
-    "type": "normal",
-    "lang": "chs",
-    "game": "genshin",
-    "item_id": "10000001"
-  }'</code></pre>
-              <p class="example-note">反向查询可以把 `type` 改为 `reverse`，并传入 `item_name`。</p>
+              <p>使用 `reverse` 按条目 ID 查询名称，使用 `normal` 按名称查询条目 ID。</p>
               <pre><code>curl -X POST https://api.uigf.org/translate \
   -H "content-type: application/json" \
   -d '{
     "type": "reverse",
+    "lang": "chs",
+    "game": "genshin",
+    "item_id": "10000001"
+  }'</code></pre>
+              <p class="example-note">正向查询使用 `normal`，并传入 `item_name`。</p>
+              <pre><code>curl -X POST https://api.uigf.org/translate \
+  -H "content-type: application/json" \
+  -d '{
+    "type": "normal",
     "lang": "chs",
     "game": "genshin",
     "item_name": "旅行者"
@@ -141,7 +141,7 @@
           </div>
           <div class="note-copy">
             <p>原神和千星奇遇分别提供独立数据包。`genshinfull` 是请求时组合的虚拟包，不会出现在本页的收录卡片中。</p>
-            <p>想了解请求参数、响应结构和可用语言，请查看完整的 <a href="/api/v1/docs">OpenAPI 文档</a>。</p>
+            <p>想了解请求参数、响应结构和可用语言，请查看完整的 <a href="/api/v1/docs" data-docs-link>OpenAPI 文档</a>。</p>
           </div>
         </section>
       </main>

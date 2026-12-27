@@ -395,6 +395,7 @@ def public_stats():
         game for game, metadata in metadata_by_game.items() if metadata is None
     )
     database_counts: dict[str, int] = {}
+    database_fallback_failed = False
     if missing_games:
         db = None
         try:
@@ -402,10 +403,12 @@ def public_stats():
             database_counts = _database_item_counts(db, missing_games)
         except Exception as exc:
             logger.exception("Failed to read dictionary counts")
-            raise HTTPException(
-                status_code=503,
-                detail="Dictionary statistics are unavailable",
-            ) from exc
+            database_fallback_failed = True
+            if all(metadata is None for metadata in metadata_by_game.values()):
+                raise HTTPException(
+                    status_code=503,
+                    detail="Dictionary statistics are unavailable",
+                ) from exc
         finally:
             if db is not None:
                 db.close()
@@ -420,7 +423,11 @@ def public_stats():
                 "item_count": (
                     metadata["item_count"]
                     if metadata is not None
-                    else database_counts.get(game, 0)
+                    else (
+                        None
+                        if database_fallback_failed
+                        else database_counts.get(game, 0)
+                    )
                 ),
                 "updated_at": metadata.get("updated_at") if metadata else None,
                 "dictionary_url": f"/dict/{game}/all.json",
@@ -1265,7 +1272,6 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
         virtual_localization = localization_sets.pop("genshinfull", None)
         artifact_sets: dict[str, dict[str, bytes]] = {}
         checksums_by_game: dict[str, dict[str, str]] = {}
-        publish_timestamp = utc_now_iso()
         for package, localization_dict in localization_sets.items():
             if package == "zzz":
                 localization_dict = _filter_unnamed_localization(localization_dict)
@@ -1282,8 +1288,6 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
                 language_dicts,
                 dict(language_dicts),
                 source_metadata_by_game.get(package),
-                item_count=package_item_counts[package],
-                updated_at=publish_timestamp,
             )
             artifact_sets[package] = artifacts
             checksums_by_game[package] = checksums
@@ -1301,6 +1305,16 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
                 dict(virtual_language_dicts),
             )
             checksums_by_game["genshinfull"] = virtual_checksums
+
+        # Capture the publication timestamp immediately before the atomic artifact swap.
+        publish_timestamp = utc_now_iso()
+        for package, artifacts in artifact_sets.items():
+            artifacts["metadata.json"] = _json_bytes(
+                {
+                    "item_count": package_item_counts[package],
+                    "updated_at": publish_timestamp,
+                }
+            )
 
         db = SessionLocal()
         if len(artifact_sets) == 1 and not legacy_packages_to_remove:

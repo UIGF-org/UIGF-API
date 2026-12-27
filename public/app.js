@@ -68,6 +68,13 @@ function renderCatalog(games) {
   }
 }
 
+function updateDocsLinks(docsUrl) {
+  if (!docsUrl) return;
+  document.querySelectorAll("[data-docs-link]").forEach((link) => {
+    link.href = docsUrl;
+  });
+}
+
 async function loadCatalog() {
   const response = await fetch("/stats", { headers: { Accept: "application/json" } });
   const payload = await response.json().catch(() => ({}));
@@ -75,6 +82,7 @@ async function loadCatalog() {
     throw new Error(payload.detail || `统计读取失败（${response.status}）`);
   }
   const games = Array.isArray(payload.games) ? payload.games : [];
+  updateDocsLinks(payload.docs_url);
   renderCatalog(games);
   $("#catalog-status").textContent = `共 ${games.length} 个数据包`;
   $("#footer-updated").textContent = `统计读取于 ${formatTime(new Date().toISOString())}`;

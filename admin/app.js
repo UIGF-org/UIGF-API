@@ -40,6 +40,7 @@ const state = {
   watchers: new Set(),
   logsRequestId: 0,
   logsLoading: false,
+  catalogRequestId: 0,
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -128,11 +129,14 @@ function renderCatalog(games = state.catalog) {
 
 async function loadCatalog() {
   const grid = $("#catalog-grid");
+  const requestId = ++state.catalogRequestId;
   try {
     const payload = await api("/stats");
+    if (requestId !== state.catalogRequestId) return;
     state.catalog = Array.isArray(payload.games) ? payload.games : [];
     renderCatalog();
   } catch (error) {
+    if (requestId !== state.catalogRequestId) return;
     if (!grid) return;
     grid.replaceChildren();
     const notice = document.createElement("p");
@@ -424,11 +428,9 @@ async function start() {
   });
   $("#next-page").addEventListener("click", () => loadLogs({ append: true }));
   $("#detail-close").addEventListener("click", () => $("#detail-dialog").close());
-  try {
-    await Promise.all([loadGames(), loadLogs(), loadCatalog()]);
-  } catch (error) {
-    showNotice(error.message);
-  }
+  const results = await Promise.allSettled([loadGames(), loadLogs(), loadCatalog()]);
+  const failure = results.find((result) => result.status === "rejected");
+  if (failure) showNotice(failure.reason?.message || "初始化失败");
 }
 
 start();

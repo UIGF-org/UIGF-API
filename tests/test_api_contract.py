@@ -107,6 +107,27 @@ class ApiContractTests(unittest.TestCase):
         self.assertEqual(games["starrail"]["item_count"], 0)
         self.assertIsNone(games["zzz"]["updated_at"])
 
+    def test_stats_keeps_metadata_when_database_fallback_fails(self):
+        metadata = {
+            "genshin": {"item_count": 9, "updated_at": "2026-01-01T00:00:00+00:00"},
+            "ugc": None,
+            "starrail": None,
+            "zzz": None,
+        }
+        with (
+            patch("main._read_dictionary_metadata", side_effect=metadata.get),
+            patch("main.SessionLocal", side_effect=RuntimeError("database offline")),
+            TestClient(app) as client,
+        ):
+            response = client.get("/stats")
+
+        self.assertEqual(response.status_code, 200)
+        games = {item["name"]: item for item in response.json()["games"]}
+        self.assertEqual(games["genshin"]["item_count"], 9)
+        self.assertIsNone(games["ugc"]["item_count"])
+        self.assertIsNone(games["starrail"]["item_count"])
+        self.assertIsNone(games["zzz"]["item_count"])
+
     def test_refresh_artifacts_include_publish_metadata(self):
         artifacts, checksums = _build_refresh_artifacts(
             "genshin",
