@@ -9,6 +9,7 @@ import uuid
 from contextlib import asynccontextmanager
 from collections import OrderedDict
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Event, Lock, RLock, Thread
@@ -27,7 +28,7 @@ from fastapi import (
     Request,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sentry_sdk.integrations.fastapi import FastApiIntegration
 from sentry_sdk.integrations.starlette import StarletteIntegration
@@ -41,9 +42,13 @@ from api_config import (
     API_VERSION,
     CORS_ALLOW_ORIGINS,
     DOCS_URL,
+    GENSHIN_ALL_PACKAGES,
     GENSHIN_DATA_PACKAGES,
     LANGUAGE_PAIRS,
+    LEGACY_VIRTUAL_GAME_IDS,
+    READABLE_GAMES,
     REFRESHABLE_GAMES,
+    VIRTUAL_GAMES,
     SENTRY_FULL_URL,
     TOKEN,
     game_name_id_map,
@@ -98,6 +103,17 @@ if SENTRY_FULL_URL:
 # ---------------------------------------------------------------------
 def get_game_id_by_name(name: str) -> Optional[int]:
     return game_name_id_map.get(name)
+
+
+def _game_ids_for_read(game: str) -> tuple[int, ...]:
+    if game == "genshinfull":
+        return tuple(game_name_id_map[name] for name in GENSHIN_DATA_PACKAGES)
+    game_id = get_game_id_by_name(game)
+    return (game_id,) if game_id is not None else ()
+
+
+def _is_supported_game(game: str) -> bool:
+    return game in READABLE_GAMES
 
 
 md5_dict_cache: Dict[str, Dict[str, str]] = {}
@@ -436,6 +452,10 @@ async def admin_dashboard_redirect():
 
 @app.get("/admin/api/games", tags=["admin"])
 def admin_games():
+    games = {
+        **game_name_id_map,
+        **{game: None for game in VIRTUAL_GAMES},
+    }
     return {
         "games": [
             {
@@ -443,7 +463,7 @@ def admin_games():
                 "id": game_id,
                 "refreshable": game in REFRESHABLE_GAMES,
             }
-            for game, game_id in game_name_id_map.items()
+            for game, game_id in games.items()
         ],
         "retention_days": positive_int_env("REFRESH_LOG_RETENTION_DAYS", 15),
     }
@@ -491,7 +511,7 @@ def admin_refresh_logs(
     limit: int = Query(default=50, ge=1, le=100),
     cursor: Optional[str] = Query(default=None),
 ):
-    if game is not None and game not in game_name_id_map:
+    if game is not None and game not in READABLE_GAMES:
         raise HTTPException(status_code=404, detail="Game not supported")
     if status is not None and status not in {
         "queued",
@@ -552,11 +572,16 @@ def translate(request_data: TranslateRequest, request: Request, db: Session = De
         else:
             raise HTTPException(status_code=403, detail="Language not supported")
 
-    game_id = get_game_id_by_name(request_data.game)
-    if game_id is None:
+    game = request_data.game
+    game_ids = _game_ids_for_read(game)
+    if not game_ids:
         raise HTTPException(status_code=403, detail="Game not supported")
 
     translate_type = request_data.type.lower()
+    column_attr = crud.get_lang_column(lang)
+    if not column_attr:
+        raise HTTPException(status_code=403, detail="Language not recognized")
+    persistent_game_id = game_ids[0] if len(game_ids) == 1 else None
 
     # -------- text -> id ---------------
     if translate_type == "normal":
@@ -564,15 +589,11 @@ def translate(request_data: TranslateRequest, request: Request, db: Session = De
         if not word:
             raise HTTPException(status_code=400, detail="item_name must be provided")
 
-        column_attr = crud.get_lang_column(lang)
-        if not column_attr:
-            raise HTTPException(status_code=403, detail="Language not recognized")
-
         if word.startswith("[") and word.endswith("]"):
             word_list = _parse_json_list(word, "item_name")
             rows = (
-                db.query(column_attr, getattr(column_attr.property.parent.class_, "item_id"))
-                .filter_by(game_id=game_id)
+                db.query(column_attr, models.I18nDict.item_id)
+                .filter(models.I18nDict.game_id.in_(game_ids))
                 .filter(column_attr.in_(word_list))
                 .all()
             )
@@ -586,94 +607,103 @@ def translate(request_data: TranslateRequest, request: Request, db: Session = De
             }
             return TranslateResponse(item_id=[text_to_id.get(w, 0) for w in word_list])
 
-        cache_key = ("normal", game_id, lang, word)
-        cache_generation = _translation_cache_generation(game_id)
-        cached_item_id = _translation_cache_get(cache_key)
-        if cached_item_id is not None:
-            return TranslateResponse(item_id=cached_item_id, item_name=word)
+        cache_key = ("normal", game, lang, word)
+        cache_generation = (
+            _translation_cache_generation(persistent_game_id)
+            if persistent_game_id is not None
+            else None
+        )
+        if persistent_game_id is not None:
+            cached_item_id = _translation_cache_get(cache_key)
+            if cached_item_id is not None:
+                return TranslateResponse(item_id=cached_item_id, item_name=word)
 
-        redis_item_id = _redis_get(request, game_id, f"name:{lang}:{word}")
-        if redis_item_id is not None:
-            redis_item_id = _stable_item_id([redis_item_id])
-            _translation_cache_set(
-                cache_key,
-                redis_item_id,
-                game_id=game_id,
-                generation=cache_generation,
-            )
-            return TranslateResponse(item_id=redis_item_id, item_name=word)
+            redis_item_id = _redis_get(request, persistent_game_id, f"name:{lang}:{word}")
+            if redis_item_id is not None:
+                redis_item_id = _stable_item_id([redis_item_id])
+                _translation_cache_set(
+                    cache_key,
+                    redis_item_id,
+                    game_id=persistent_game_id,
+                    generation=cache_generation,
+                )
+                return TranslateResponse(item_id=redis_item_id, item_name=word)
 
-        row = (
-            db.query(getattr(column_attr.property.parent.class_, "item_id"))
-            .filter_by(game_id=game_id)
+        rows = (
+            db.query(models.I18nDict.item_id)
+            .filter(models.I18nDict.game_id.in_(game_ids))
             .filter(column_attr == word)
             .all()
         )
-        if not row:
+        if not rows:
             raise HTTPException(status_code=404, detail="Hash ID not found")
-        item_id = _stable_item_id(item[0] for item in row)
-        _translation_cache_set(
-            cache_key,
-            item_id,
-            game_id=game_id,
-            generation=cache_generation,
-        )
+        item_id = _stable_item_id(row[0] for row in rows)
+        if persistent_game_id is not None:
+            _translation_cache_set(
+                cache_key,
+                item_id,
+                game_id=persistent_game_id,
+                generation=cache_generation,
+            )
         return TranslateResponse(item_id=item_id, item_name=word)
 
     # -------- id -> text ---------------
-    elif translate_type == "reverse":
+    if translate_type == "reverse":
         item_id = request_data.item_id
         if not item_id:
             raise HTTPException(status_code=400, detail="item_id must be provided")
 
-        column_attr = crud.get_lang_column(lang)
-        if not column_attr:
-            raise HTTPException(status_code=403, detail="Language not recognized")
-
         if item_id.startswith("[") and item_id.endswith("]"):
             item_id_list = _parse_json_list(item_id, "item_id")
             rows = (
-                db.query(getattr(column_attr.property.parent.class_, "item_id"), column_attr)
-                .filter_by(game_id=game_id)
-                .filter(getattr(column_attr.property.parent.class_, "item_id").in_(item_id_list))
+                db.query(models.I18nDict.item_id, column_attr)
+                .filter(models.I18nDict.game_id.in_(game_ids))
+                .filter(models.I18nDict.item_id.in_(item_id_list))
                 .all()
             )
             id_to_text = {str(iid): txt for iid, txt in rows}
             return TranslateResponse(item_name=[id_to_text.get(str(iid), "") for iid in item_id_list])
 
-        cache_key = ("reverse", game_id, lang, item_id)
-        cache_generation = _translation_cache_generation(game_id)
-        cached_text = _translation_cache_get(cache_key)
-        if cached_text is not None:
-            return TranslateResponse(item_name=cached_text, item_id=item_id)
+        cache_key = ("reverse", game, lang, item_id)
+        cache_generation = (
+            _translation_cache_generation(persistent_game_id)
+            if persistent_game_id is not None
+            else None
+        )
+        if persistent_game_id is not None:
+            cached_text = _translation_cache_get(cache_key)
+            if cached_text is not None:
+                return TranslateResponse(item_name=cached_text, item_id=item_id)
 
-        redis_payload = _redis_get(request, game_id, f"item:{item_id}")
-        if redis_payload:
-            try:
-                redis_text = json.loads(redis_payload).get(f"{lang}_text", "")
-                _translation_cache_set(
-                    cache_key,
-                    redis_text,
-                    game_id=game_id,
-                    generation=cache_generation,
-                )
-                return TranslateResponse(item_name=redis_text, item_id=item_id)
-            except (TypeError, json.JSONDecodeError):
-                logger.warning("Invalid Redis translation payload for %s", item_id)
+            redis_payload = _redis_get(request, persistent_game_id, f"item:{item_id}")
+            if redis_payload:
+                try:
+                    redis_text = json.loads(redis_payload).get(f"{lang}_text", "")
+                    _translation_cache_set(
+                        cache_key,
+                        redis_text,
+                        game_id=persistent_game_id,
+                        generation=cache_generation,
+                    )
+                    return TranslateResponse(item_name=redis_text, item_id=item_id)
+                except (TypeError, json.JSONDecodeError):
+                    logger.warning("Invalid Redis translation payload for %s", item_id)
 
         row = (
             db.query(column_attr)
-            .filter_by(game_id=game_id, item_id=item_id)
+            .filter(models.I18nDict.game_id.in_(game_ids))
+            .filter(models.I18nDict.item_id == item_id)
             .first()
         )
         if not row:
             raise HTTPException(status_code=404, detail="Word at this ID not found")
-        _translation_cache_set(
-            cache_key,
-            row[0],
-            game_id=game_id,
-            generation=cache_generation,
-        )
+        if persistent_game_id is not None:
+            _translation_cache_set(
+                cache_key,
+                row[0],
+                game_id=persistent_game_id,
+                generation=cache_generation,
+            )
         return TranslateResponse(item_name=row[0], item_id=item_id)
 
     raise HTTPException(status_code=403, detail="Translate type not supported")
@@ -682,8 +712,8 @@ def translate(request_data: TranslateRequest, request: Request, db: Session = De
 # ---------- identify --------------------------------------------------
 @app.get("/identify/{game}/{word}", tags=["translate"])
 def identify_item_in_i18n(game: str, word: str, db: Session = Depends(get_db)):
-    game_id = get_game_id_by_name(game)
-    if game_id is None:
+    game_ids = _game_ids_for_read(game)
+    if not game_ids:
         raise HTTPException(status_code=404, detail="Game not supported")
 
     or_clauses = []
@@ -696,7 +726,7 @@ def identify_item_in_i18n(game: str, word: str, db: Session = Depends(get_db)):
 
     results = (
         db.query(models.I18nDict)
-        .filter(models.I18nDict.game_id == game_id, or_(*or_clauses))
+        .filter(models.I18nDict.game_id.in_(game_ids), or_(*or_clauses))
         .all()
     )
     if not results:
@@ -718,7 +748,7 @@ def identify_item_in_i18n(game: str, word: str, db: Session = Depends(get_db)):
 # ---------- dict download --------------------------------------------
 @app.get("/dict/{game}/{lang}.json", tags=["dictionary"])
 def download_language_dict_json(game: str, lang: str):
-    if get_game_id_by_name(game) is None:
+    if not _is_supported_game(game):
         raise HTTPException(status_code=403, detail="Game not supported")
 
     lang = lang.lower()
@@ -727,6 +757,25 @@ def download_language_dict_json(game: str, lang: str):
             lang = LANGUAGE_PAIRS[lang]
         else:
             raise HTTPException(status_code=403, detail="Language not supported")
+
+    if game == "genshinfull":
+        db = SessionLocal()
+        try:
+            try:
+                artifacts, _checksums = _build_virtual_genshinfull_artifacts(db)
+            except LookupError as exc:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Genshin dictionary package has not been published; run /refresh/genshin",
+                ) from exc
+        finally:
+            db.close()
+        if lang == "md5":
+            return Response(content=artifacts["md5.json"], media_type="application/json")
+        artifact_name = "all.json" if lang == "all" else f"{lang}.json"
+        if artifact_name not in artifacts:
+            raise HTTPException(status_code=400, detail="Invalid request")
+        return Response(content=artifacts[artifact_name], media_type="application/json")
 
     file_path = f"dict/{game}/{lang}.json"
     if os.path.exists(file_path):
@@ -881,6 +930,35 @@ def _build_refresh_artifacts(
     return artifacts, checksums
 
 
+def _build_virtual_genshinfull_artifacts(db: Session) -> tuple[dict[str, bytes], dict[str, str]]:
+    """Build the combined package in memory from the persisted base packages."""
+    rows = (
+        db.query(models.I18nDict)
+        .filter(models.I18nDict.game_id.in_(_game_ids_for_read("genshinfull")))
+        .order_by(models.I18nDict.item_id)
+        .all()
+    )
+    required_game_ids = set(_game_ids_for_read("genshinfull"))
+    if not rows or {row.game_id for row in rows} != required_game_ids:
+        raise LookupError("Genshin base packages have not been published")
+    language_dicts = {}
+    for language in CORE_LANGUAGES:
+        localization = {}
+        for row in rows:
+            text = getattr(row, f"{language}_text")
+            if not text:
+                continue
+            if row.item_id in localization:
+                raise ValueError(f"Duplicate Genshin package item ID {row.item_id}")
+            localization[row.item_id] = {language: text}
+        language_dicts[language] = _build_language_dict(language, localization)
+    return _build_refresh_artifacts(
+        "genshinfull",
+        language_dicts,
+        dict(language_dicts),
+    )
+
+
 def _restore_published_artifacts(
     targets: set[str], backups: dict[str, str | None]
 ) -> None:
@@ -908,6 +986,8 @@ def _publish_artifacts(game: str, artifacts: dict[str, bytes]) -> dict[str, str 
 
 def _publish_artifact_sets(
     artifact_sets: dict[str, dict[str, bytes]],
+    *,
+    remove_games: tuple[str, ...] = (),
 ) -> dict[str, str | None]:
     """Publish several dictionary sets as one filesystem transaction."""
     transaction_id = uuid.uuid4().hex
@@ -926,6 +1006,20 @@ def _publish_artifact_sets(
                     stream.write(payload)
                     stream.flush()
                     os.fsync(stream.fileno())
+
+        for game in remove_games:
+            directory = os.path.join("dict", game)
+            if not os.path.isdir(directory):
+                continue
+            for name in os.listdir(directory):
+                target = os.path.join(directory, name)
+                if not os.path.isfile(target):
+                    continue
+                backup = f"{target}.{transaction_id}.bak"
+                shutil.copy2(target, backup)
+                backups[target] = backup
+                os.remove(target)
+                published.add(target)
 
         for target, staged_path in staged.items():
             backup = f"{target}.{transaction_id}.bak" if os.path.exists(target) else None
@@ -956,7 +1050,7 @@ def _finalize_artifacts(backups: dict[str, str | None]) -> None:
 # ---------- source metadata ------------------------------------------
 @app.get("/source/{game}", tags=["source"])
 def source_metadata(game: str):
-    if get_game_id_by_name(game) is None:
+    if not _is_supported_game(game):
         raise HTTPException(status_code=403, detail="Game not supported")
     file_path = os.path.join("dict", game, "source.json")
     if not os.path.exists(file_path):
@@ -1027,18 +1121,23 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
             logger.warning("Redis refresh lock unavailable for %s: %s", game, exc)
 
         source_metadata_by_game: dict[str, dict | None] = {}
+        legacy_packages_to_remove: tuple[str, ...] = ()
+        legacy_game_ids_to_clear: tuple[int, ...] = ()
         if game == "genshin":
-            localization_sets = fetch_genshin_updates()
-            missing_packages = set(GENSHIN_DATA_PACKAGES) - set(localization_sets)
+            fetched_packages = fetch_genshin_updates()
+            missing_packages = set(GENSHIN_ALL_PACKAGES) - set(fetched_packages)
             if missing_packages:
                 raise ValueError(
                     "Genshin refresh did not return data for: "
                     + ", ".join(sorted(missing_packages))
                 )
             localization_sets = {
-                package: localization_sets[package]
+                package: fetched_packages[package]
                 for package in GENSHIN_DATA_PACKAGES
             }
+            localization_sets["genshinfull"] = fetched_packages["genshinfull"]
+            legacy_packages_to_remove = ("genshinfull",)
+            legacy_game_ids_to_clear = tuple(LEGACY_VIRTUAL_GAME_IDS.values())
         elif game == "starrail":
             result: FetchResult = fetch_starrail_update_with_metadata()
             localization_sets = {game: result.localization_dict}
@@ -1052,6 +1151,7 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
                 "error_summary": f"Unsupported game: {game}",
             }
 
+        virtual_localization = localization_sets.pop("genshinfull", None)
         artifact_sets: dict[str, dict[str, bytes]] = {}
         checksums_by_game: dict[str, dict[str, str]] = {}
         for package, localization_dict in localization_sets.items():
@@ -1074,11 +1174,30 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
             artifact_sets[package] = artifacts
             checksums_by_game[package] = checksums
 
+        if virtual_localization is not None:
+            _validate_localization_payload(virtual_localization)
+            package_item_counts["genshinfull"] = len(virtual_localization)
+            virtual_language_dicts = {
+                language: _build_language_dict(language, virtual_localization)
+                for language in CORE_LANGUAGES
+            }
+            _virtual_artifacts, virtual_checksums = _build_refresh_artifacts(
+                "genshinfull",
+                virtual_language_dicts,
+                dict(virtual_language_dicts),
+            )
+            checksums_by_game["genshinfull"] = virtual_checksums
+
         db = SessionLocal()
-        if len(artifact_sets) == 1:
+        if len(artifact_sets) == 1 and not legacy_packages_to_remove:
             backups = _publish_artifacts(game, artifact_sets[game])
         else:
-            backups = _publish_artifact_sets(artifact_sets)
+            backups = _publish_artifact_sets(
+                artifact_sets,
+                remove_games=legacy_packages_to_remove,
+            )
+        for game_id in legacy_game_ids_to_clear:
+            crud.clear_game_data(db, game_id, commit=False)
         for package, localization_dict in localization_sets.items():
             game_id = game_name_id_map[package]
             crud.clear_game_data(db, game_id, commit=False)
@@ -1094,13 +1213,27 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
         # Advance every Redis namespace before committing the replacement rows.
         # If one namespace cannot be invalidated, abort before the database can
         # expose new rows while another worker still reads an old namespace.
-        for package in localization_sets:
-            game_id = game_name_id_map[package]
-            _advance_translation_cache_generation(game_id)
+        cache_targets = [
+            (package, game_name_id_map[package])
+            for package in localization_sets
+        ]
+        cache_targets.extend(
+            (f"legacy-{game_id}", game_id)
+            for game_id in legacy_game_ids_to_clear
+        )
+        for package, game_id in cache_targets:
+            if package.startswith("legacy-"):
+                _clear_translation_cache(game_id)
+                cache_operation = partial(crud.purge_game_cache, redis_client, game_id)
+                cache_action = "purge"
+            else:
+                _advance_translation_cache_generation(game_id)
+                cache_operation = partial(crud.invalidate_game_cache, redis_client, game_id)
+                cache_action = "invalidation"
             if not _retry_cache_operation(
-                lambda game_id=game_id: crud.invalidate_game_cache(redis_client, game_id),
+                cache_operation,
                 game_id=game_id,
-                action="invalidation",
+                action=cache_action,
             ):
                 raise RuntimeError(f"Redis cache invalidation failed for game {package}")
 
@@ -1124,6 +1257,8 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
                 )
             cache_results.append(package_cache_ready)
             md5_dict_cache[package] = checksums_by_game[package]
+        if virtual_localization is not None:
+            md5_dict_cache["genshinfull"] = checksums_by_game["genshinfull"]
         cache_invalidated = all(cache_results)
         _finalize_artifacts(backups)
         backups = None
@@ -1162,8 +1297,21 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
 # ---------- checksum --------------------------------------------------
 @app.get("/md5/{game}", tags=["checksum"])
 async def get_checksum(game: str, background_tasks: BackgroundTasks):
-    if game not in game_name_id_map:
+    if not _is_supported_game(game):
         raise HTTPException(status_code=403, detail="Game name not accepted")
+    if game == "genshinfull":
+        db = SessionLocal()
+        try:
+            try:
+                _artifacts, checksums = _build_virtual_genshinfull_artifacts(db)
+            except LookupError as exc:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Genshin package has not been published; run /refresh/genshin",
+                ) from exc
+        finally:
+            db.close()
+        return checksums
     if game not in md5_dict_cache:
         background_tasks.add_task(make_checksum, game)
         return {"status": "No checksum yet; generating"}
@@ -1171,6 +1319,14 @@ async def get_checksum(game: str, background_tasks: BackgroundTasks):
 
 
 def make_checksum(game: str):
+    if game == "genshinfull":
+        db = SessionLocal()
+        try:
+            _artifacts, checksums = _build_virtual_genshinfull_artifacts(db)
+        finally:
+            db.close()
+        md5_dict_cache[game] = checksums
+        return True
     if game not in game_name_id_map and game != "all":
         return False
 

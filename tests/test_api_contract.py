@@ -10,7 +10,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-from api_config import game_name_id_map
+from api_config import READABLE_GAMES, game_name_id_map
 from db.models import I18nDict
 from db.schemas import TranslateRequest
 from main import (
@@ -35,7 +35,7 @@ class ApiContractTests(unittest.TestCase):
     def test_game_ids_and_translate_schema_include_genshin_packages(self):
         self.assertEqual(game_name_id_map["genshin"], 1)
         self.assertEqual(game_name_id_map["ugc"], 4)
-        self.assertEqual(game_name_id_map["genshinfull"], 5)
+        self.assertIn("genshinfull", READABLE_GAMES)
         for game in ("ugc", "genshinfull"):
             request = TranslateRequest(
                 type="normal",
@@ -66,6 +66,7 @@ class ApiContractTests(unittest.TestCase):
         with (
             patch("main.os.path.exists", return_value=False),
             patch("main.SessionLocal") as session_local,
+            patch("main._build_virtual_genshinfull_artifacts", side_effect=LookupError),
             TestClient(app) as client,
         ):
             responses = {
@@ -76,7 +77,7 @@ class ApiContractTests(unittest.TestCase):
         for response in responses.values():
             self.assertEqual(response.status_code, 404)
             self.assertIn("refresh/genshin", response.json()["detail"])
-        session_local.assert_not_called()
+        session_local.assert_called_once()
 
     def test_sentry_debug_is_hidden_without_debug_mode(self):
         with patch.dict(os.environ, {"DEBUG": "0"}, clear=False):
@@ -147,7 +148,7 @@ class ApiContractTests(unittest.TestCase):
         db.add_all(
             [
                 I18nDict(game_id=4, item_id=2001, chs_text="千星关卡"),
-                I18nDict(game_id=5, item_id=3001, chs_text="组合条目"),
+                I18nDict(game_id=1, item_id=3001, chs_text="组合条目"),
             ]
         )
         db.commit()
@@ -183,6 +184,38 @@ class ApiContractTests(unittest.TestCase):
         self.assertEqual(ugc.json()["item_id"], 2001)
         self.assertEqual(full.status_code, 200)
         self.assertEqual(full.json()["item_id"], 3001)
+
+    def test_virtual_full_dictionary_and_checksum_compose_persisted_packages(self):
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        I18nDict.__table__.create(engine)
+        with Session(engine) as db:
+            db.add_all(
+                [
+                    I18nDict(game_id=1, item_id=1001, chs_text="本体条目"),
+                    I18nDict(game_id=4, item_id=2001, chs_text="UGC 条目"),
+                ]
+            )
+            db.commit()
+
+        with (
+            patch("main.SessionLocal", side_effect=lambda: Session(engine)),
+            TestClient(app) as client,
+        ):
+            dictionary = client.get("/dict/genshinfull/chs.json")
+            checksum = client.get("/md5/genshinfull")
+
+        engine.dispose()
+        self.assertEqual(dictionary.status_code, 200)
+        self.assertEqual(dictionary.json(), {"本体条目": 1001, "UGC 条目": 2001})
+        self.assertEqual(checksum.status_code, 200)
+        self.assertEqual(
+            checksum.json()["chs"],
+            hashlib.md5(dictionary.content).hexdigest(),
+        )
 
     def test_cache_fill_from_an_earlier_generation_is_rejected(self):
         _clear_translation_cache()
@@ -290,7 +323,7 @@ class ApiContractTests(unittest.TestCase):
 
         restore.assert_called_once_with(set(backups), backups)
 
-    def test_genshin_refresh_updates_all_three_packages(self):
+    def test_genshin_refresh_updates_two_persisted_packages_and_virtual_full(self):
         class FakeLock:
             def acquire(self, blocking=False):
                 return True
@@ -328,6 +361,7 @@ class ApiContractTests(unittest.TestCase):
             patch("main.crud.insert_localization_data") as insert,
             patch("main._advance_translation_cache_generation"),
             patch("main.crud.invalidate_game_cache", return_value=True),
+            patch("main.crud.purge_game_cache", return_value=True),
             patch("main.crud.cache_localization_data"),
         ):
             result = force_refresh_local_data("genshin", FakeRedis())
@@ -335,14 +369,15 @@ class ApiContractTests(unittest.TestCase):
         self.assertEqual(result["status"], "succeeded")
         self.assertEqual(result["item_count"], 2)
         self.assertEqual(result["package_item_counts"], {"genshin": 1, "ugc": 1, "genshinfull": 2})
-        self.assertEqual(set(publish.call_args.args[0]), {"genshin", "ugc", "genshinfull"})
+        self.assertEqual(set(publish.call_args.args[0]), {"genshin", "ugc"})
+        self.assertEqual(publish.call_args.kwargs["remove_games"], ("genshinfull",))
         self.assertEqual(
             [entry.args[1] for entry in clear.call_args_list],
-            [1, 4, 5],
+            [5, 1, 4],
         )
         self.assertEqual(
             [entry.args[2] for entry in insert.call_args_list],
-            [1, 4, 5],
+            [1, 4],
         )
 
     def test_genshin_refresh_does_not_commit_when_cache_invalidation_fails(self):
@@ -387,6 +422,7 @@ class ApiContractTests(unittest.TestCase):
             patch("main.crud.insert_localization_data"),
             patch("main._advance_translation_cache_generation"),
             patch("main.crud.invalidate_game_cache", return_value=False),
+            patch("main.crud.purge_game_cache", return_value=True),
             patch("main.time.sleep"),
         ):
             with self.assertRaisesRegex(RuntimeError, "cache invalidation failed"):
@@ -445,6 +481,7 @@ def test_genshin_refresh_rolls_back_all_package_files_on_insert_failure(tmp_path
         patch("main.crud.insert_localization_data", side_effect=fail_on_ugc_insert),
         patch("main._advance_translation_cache_generation"),
         patch("main.crud.invalidate_game_cache", return_value=True),
+        patch("main.crud.purge_game_cache", return_value=True),
     ):
         with pytest.raises(RuntimeError, match="synthetic ugc insert failure"):
             force_refresh_local_data("genshin", FakeRedis())
@@ -453,8 +490,8 @@ def test_genshin_refresh_rolls_back_all_package_files_on_insert_failure(tmp_path
     assert original_genshin_file.read_bytes() == b"old-genshin"
     for package in ("ugc", "genshinfull"):
         package_directory = tmp_path / "dict" / package
-        assert package_directory.exists()
-        assert list(package_directory.iterdir()) == []
+        if package_directory.exists():
+            assert list(package_directory.iterdir()) == []
 
 
 if __name__ == "__main__":

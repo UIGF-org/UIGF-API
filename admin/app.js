@@ -220,7 +220,7 @@ function openConfirm(game) {
   const dialog = $("#confirm-dialog");
   $("#confirm-title").textContent = `确认刷新${gameLabel(game)}？`;
   $("#confirm-copy").textContent = game === "genshin"
-    ? "本次刷新会抓取一次上游数据，并同步更新 genshin、ugc、genshinfull 三套原神字典。运行期间无法再次提交原神刷新。"
+    ? "本次刷新会抓取一次上游数据，并更新 genshin 与 ugc 两套源字典。genshinfull 会在请求时组合。运行期间无法再次提交原神刷新。"
     : "刷新会抓取上游数据并更新本地字典。运行期间同一游戏无法再次提交。";
   const submit = $("#confirm-submit");
   const handler = async (event) => {

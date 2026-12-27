@@ -84,6 +84,21 @@ class CrudTests(unittest.TestCase):
         self.assertEqual(crud.get_cache_key(redis_client, 1, "item:223"), "uigf:game-1:v1:item:223")
         self.assertNotEqual(crud.get_cache_key(redis_client, 1, "item:223"), "uigf:game-1:v0:item:223")
 
+    def test_purge_game_cache_removes_retired_partition_keys(self):
+        redis_client = FakeRedis()
+        redis_client.values.update(
+            {
+                "uigf:game-5:cache-generation": "3",
+                "uigf:game-5:v3:item:223": "legacy",
+                "uigf:game-4:cache-generation": "2",
+            }
+        )
+
+        self.assertTrue(crud.purge_game_cache(redis_client, 5))
+        self.assertNotIn("uigf:game-5:cache-generation", redis_client.values)
+        self.assertNotIn("uigf:game-5:v3:item:223", redis_client.values)
+        self.assertIn("uigf:game-4:cache-generation", redis_client.values)
+
 
 if __name__ == "__main__":
     unittest.main()
