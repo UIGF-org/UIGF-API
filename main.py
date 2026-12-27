@@ -599,7 +599,7 @@ def translate(request_data: TranslateRequest, request: Request, db: Session = De
             )
             text_to_ids = {}
             for text, item_id in rows:
-                if text:
+                if text in word_list:
                     text_to_ids.setdefault(text, []).append(item_id)
             text_to_id = {
                 text: _stable_item_id(item_ids)
@@ -630,14 +630,15 @@ def translate(request_data: TranslateRequest, request: Request, db: Session = De
                 return TranslateResponse(item_id=redis_item_id, item_name=word)
 
         rows = (
-            db.query(models.I18nDict.item_id)
+            db.query(column_attr, models.I18nDict.item_id)
             .filter(models.I18nDict.game_id.in_(game_ids))
             .filter(column_attr == word)
             .all()
         )
-        if not rows:
+        exact_rows = [(text, item_id) for text, item_id in rows if text == word]
+        if not exact_rows:
             raise HTTPException(status_code=404, detail="Hash ID not found")
-        item_id = _stable_item_id(row[0] for row in rows)
+        item_id = _stable_item_id(item_id for _text, item_id in exact_rows)
         if persistent_game_id is not None:
             _translation_cache_set(
                 cache_key,
@@ -752,10 +753,9 @@ def download_language_dict_json(game: str, lang: str):
         raise HTTPException(status_code=403, detail="Game not supported")
 
     lang = lang.lower()
-    if lang not in ACCEPTED_LANGUAGES and lang not in {"all", "md5"}:
-        if len(lang) == 5 and lang in LANGUAGE_PAIRS:
-            lang = LANGUAGE_PAIRS[lang]
-        else:
+    if lang not in {"all", "md5"} and lang not in CORE_LANGUAGES:
+        lang = LANGUAGE_PAIRS.get(lang, "")
+        if not lang:
             raise HTTPException(status_code=403, detail="Language not supported")
 
     if game == "genshinfull":
@@ -1239,6 +1239,12 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
 
         db.commit()
         db_committed = True
+
+        # A reader can have loaded the old committed rows after the first
+        # generation advance and before this commit. Advance once more so that
+        # such a cache fill is rejected after the new rows become visible.
+        for package in localization_sets:
+            _advance_translation_cache_generation(game_name_id_map[package])
 
         cache_results = []
         for package, localization_dict in localization_sets.items():

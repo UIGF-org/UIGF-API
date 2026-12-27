@@ -328,7 +328,9 @@ function openDetail(job) {
 async function loadGames() {
   const payload = await api("/admin/api/games");
   state.games = (payload.games || []).filter(isRefreshableGame);
-  $("#log-retention").textContent = `${payload.retention_days || 15} 天`;
+  const retentionDays = payload.retention_days || 15;
+  $("#log-retention").textContent = `${retentionDays} 天`;
+  $("#context-retention").textContent = `${retentionDays} 天`;
   const select = $("#filter-game");
   const logGames = new Set([
     ...Object.keys(GAME_LABELS),
