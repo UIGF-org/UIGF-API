@@ -1,8 +1,9 @@
 import inspect
 import hashlib
+import json
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -19,6 +20,7 @@ from main import (
     _build_refresh_artifacts,
     _clear_translation_cache,
     _filter_unnamed_localization,
+    _read_dictionary_metadata,
     _restore_published_artifacts,
     _translation_cache_get,
     _translation_cache_set,
@@ -56,6 +58,76 @@ class ApiContractTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"status": "ok"})
+
+    def test_root_serves_public_homepage(self):
+        with TestClient(app) as client:
+            response = client.get("/", follow_redirects=False)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("text/html", response.headers["content-type"])
+        self.assertIn("数据收录", response.text)
+
+    def test_stats_uses_metadata_and_database_fallback(self):
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        I18nDict.__table__.create(engine)
+        with Session(engine) as db:
+            db.add_all([
+                I18nDict(game_id=1, item_id=1001),
+                I18nDict(game_id=1, item_id=1002),
+                I18nDict(game_id=4, item_id=4001),
+            ])
+            db.commit()
+
+        try:
+            with (
+                patch(
+                    "main._read_dictionary_metadata",
+                    side_effect=lambda game: (
+                        {"item_count": 9, "updated_at": "2026-01-01T00:00:00+00:00"}
+                        if game == "genshin"
+                        else None
+                    ),
+                ),
+                patch("main.SessionLocal", side_effect=lambda: Session(engine)),
+                TestClient(app) as client,
+            ):
+                response = client.get("/stats")
+        finally:
+            engine.dispose()
+
+        self.assertEqual(response.status_code, 200)
+        games = {item["name"]: item for item in response.json()["games"]}
+        self.assertEqual(games["genshin"]["item_count"], 9)
+        self.assertEqual(games["genshin"]["updated_at"], "2026-01-01T00:00:00+00:00")
+        self.assertEqual(games["ugc"]["item_count"], 1)
+        self.assertEqual(games["starrail"]["item_count"], 0)
+        self.assertIsNone(games["zzz"]["updated_at"])
+
+    def test_refresh_artifacts_include_publish_metadata(self):
+        artifacts, checksums = _build_refresh_artifacts(
+            "genshin",
+            {"chs": {"测试": 1001}},
+            {"测试": 1001},
+            item_count=1,
+            updated_at="2026-01-01T00:00:00+00:00",
+        )
+
+        self.assertEqual(
+            json.loads(artifacts["metadata.json"]),
+            {"item_count": 1, "updated_at": "2026-01-01T00:00:00+00:00"},
+        )
+        self.assertNotIn("metadata", checksums)
+
+    def test_malformed_metadata_is_ignored(self):
+        metadata_path = Mock()
+        metadata_path.open.side_effect = json.JSONDecodeError("invalid", "{", 0)
+
+        with patch("main._dictionary_metadata_path", return_value=metadata_path):
+            self.assertIsNone(_read_dictionary_metadata("genshin"))
 
     def test_dictionary_rejects_unknown_game_before_file_access(self):
         with TestClient(app) as client:

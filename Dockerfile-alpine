@@ -9,7 +9,7 @@ RUN pip install redis
 RUN pip install sqlalchemy
 RUN pip install pymysql
 RUN pip install pyinstaller
-RUN pyinstaller -F --add-data "admin:admin" main.py
+RUN pyinstaller -F --add-data "admin:admin" --add-data "public:public" main.py
 
 # Runtime
 FROM alpine:3.18 AS runtime

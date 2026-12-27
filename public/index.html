@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <meta name="description" content="UIGF API 数据收录概览与接口用法" />
+    <title>UIGF API · 数据收录</title>
+    <link rel="stylesheet" href="/public/styles.css" />
+  </head>
+  <body>
+    <div class="site-shell">
+      <header class="site-header">
+        <a class="brand" href="/" aria-label="UIGF API 首页">
+          <span class="brand-mark">U</span>
+          <span class="brand-copy">
+            <strong>UIGF API</strong>
+            <span>游戏本地化数据服务</span>
+          </span>
+        </a>
+        <nav class="site-nav" aria-label="主要链接">
+          <a href="/api/v1/docs">API 文档</a>
+          <a href="#quickstart">快速开始</a>
+        </nav>
+      </header>
+
+      <main>
+        <section class="hero" aria-labelledby="page-title">
+          <div class="hero-copy">
+            <p class="eyebrow">UIGF · DATA CATALOG</p>
+            <h1 id="page-title">一份清晰的本地化数据入口。</h1>
+            <p class="hero-lede">查看当前收录规模，按需获取翻译、反查、字典和校验和数据。</p>
+            <div class="hero-actions">
+              <a class="button button-primary" href="/api/v1/docs">打开 API 文档</a>
+              <a class="button button-ghost" href="#quickstart">查看接口样例</a>
+            </div>
+          </div>
+          <aside class="hero-note" aria-label="服务说明">
+            <span class="hero-note-label">服务状态</span>
+            <strong>公开接口可直接访问</strong>
+            <span>数据包会在成功发布后更新。</span>
+          </aside>
+        </section>
+
+        <section class="catalog-section" aria-labelledby="catalog-title">
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow">DATA CATALOG</p>
+              <h2 id="catalog-title">当前收录</h2>
+            </div>
+            <span id="catalog-status" class="section-caption">正在读取数据…</span>
+          </div>
+          <div id="catalog-grid" class="catalog-grid" aria-live="polite">
+            <p class="loading-card">正在读取数据收录信息…</p>
+          </div>
+        </section>
+
+        <section id="quickstart" class="quickstart" aria-labelledby="quickstart-title">
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow">QUICK START</p>
+              <h2 id="quickstart-title">常用接口</h2>
+            </div>
+            <span class="section-caption">示例中的地址可替换为你的 API 域名</span>
+          </div>
+
+          <div class="guide-grid">
+            <article class="guide-card">
+              <div class="guide-card-head">
+                <span class="guide-index">01</span>
+                <div>
+                  <span class="method method-post">POST</span>
+                  <h3>翻译条目</h3>
+                </div>
+              </div>
+              <p>按游戏、语言和条目 ID 查询本地化名称。</p>
+              <pre><code>curl -X POST https://api.uigf.org/translate \
+  -H "content-type: application/json" \
+  -d '{
+    "type": "normal",
+    "lang": "chs",
+    "game": "genshin",
+    "item_id": "10000001"
+  }'</code></pre>
+              <p class="example-note">反向查询可以把 `type` 改为 `reverse`，并传入 `item_name`。</p>
+              <pre><code>curl -X POST https://api.uigf.org/translate \
+  -H "content-type: application/json" \
+  -d '{
+    "type": "reverse",
+    "lang": "chs",
+    "game": "genshin",
+    "item_name": "旅行者"
+  }'</code></pre>
+            </article>
+
+            <article class="guide-card">
+              <div class="guide-card-head">
+                <span class="guide-index">02</span>
+                <div>
+                  <span class="method method-get">GET</span>
+                  <h3>反查条目</h3>
+                </div>
+              </div>
+              <p>用本地化文本寻找对应的条目 ID。</p>
+              <pre><code>GET /identify/genshin/%E6%97%85%E8%A1%8C%E8%80%85</code></pre>
+              <a class="inline-link" href="/identify/genshin/%E6%97%85%E8%A1%8C%E8%80%85">打开反查示例 →</a>
+            </article>
+
+            <article class="guide-card">
+              <div class="guide-card-head">
+                <span class="guide-index">03</span>
+                <div>
+                  <span class="method method-get">GET</span>
+                  <h3>下载字典</h3>
+                </div>
+              </div>
+              <p>下载一个数据包的完整文本映射。</p>
+              <pre><code>GET /dict/starrail/all.json</code></pre>
+              <a class="inline-link" href="/dict/starrail/all.json">下载星铁字典 →</a>
+            </article>
+
+            <article class="guide-card">
+              <div class="guide-card-head">
+                <span class="guide-index">04</span>
+                <div>
+                  <span class="method method-get">GET</span>
+                  <h3>读取校验和</h3>
+                </div>
+              </div>
+              <p>获取字典文件的 MD5 校验和。</p>
+              <pre><code>GET /md5/zzz</code></pre>
+              <a class="inline-link" href="/md5/zzz">查看绝区零校验和 →</a>
+            </article>
+          </div>
+        </section>
+
+        <section class="note-section" aria-labelledby="note-title">
+          <div>
+            <p class="eyebrow">PACKAGE NOTES</p>
+            <h2 id="note-title">关于数据包</h2>
+          </div>
+          <div class="note-copy">
+            <p>原神和千星奇遇分别提供独立数据包。`genshinfull` 是请求时组合的虚拟包，不会出现在本页的收录卡片中。</p>
+            <p>想了解请求参数、响应结构和可用语言，请查看完整的 <a href="/api/v1/docs">OpenAPI 文档</a>。</p>
+          </div>
+        </section>
+      </main>
+
+      <footer class="site-footer">
+        <span>UIGF API</span>
+        <span id="footer-updated">统计更新时间将在加载后显示</span>
+      </footer>
+    </div>
+    <script src="/public/app.js" defer></script>
+  </body>
+</html>

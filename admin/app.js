@@ -8,6 +8,7 @@ const GAME_LABELS = {
 
 const GAME_CODES = {
   genshin: "GENSHIN",
+  ugc: "THOUSAND STARS",
   starrail: "STAR RAIL",
   zzz: "ZENLESS",
 };
@@ -31,6 +32,7 @@ const STATUS_LABELS = {
 
 const state = {
   games: [],
+  catalog: [],
   jobs: new Map(),
   cursor: null,
   activeFilters: {},
@@ -69,6 +71,75 @@ function showNotice(message) {
   const notice = $("#notice");
   notice.textContent = message;
   notice.hidden = !message;
+}
+
+function renderCatalog(games = state.catalog) {
+  const grid = $("#catalog-grid");
+  if (!grid) return;
+  grid.replaceChildren();
+  if (!games.length) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = "暂无数据收录信息";
+    grid.append(empty);
+    return;
+  }
+  for (const game of games) {
+    const card = document.createElement("article");
+    card.className = "catalog-card";
+
+    const head = document.createElement("div");
+    head.className = "catalog-card-head";
+    const code = document.createElement("span");
+    code.className = "catalog-card-code";
+    code.textContent = GAME_CODES[game.name] || game.name.toUpperCase();
+    const badge = document.createElement("span");
+    badge.className = "catalog-card-badge";
+    badge.textContent = "已收录";
+    head.append(code, badge);
+
+    const name = document.createElement("strong");
+    name.className = "catalog-card-name";
+    name.textContent = game.label || gameLabel(game.name);
+
+    const count = document.createElement("strong");
+    count.className = "catalog-card-count";
+    count.textContent = game.item_count === null || game.item_count === undefined
+      ? "暂无数据"
+      : new Intl.NumberFormat("zh-CN").format(game.item_count);
+
+    const countLabel = document.createElement("span");
+    countLabel.className = "catalog-card-count-label";
+    countLabel.textContent = "条独立 item_id 记录";
+
+    const updated = document.createElement("span");
+    updated.className = "catalog-card-updated";
+    updated.textContent = `最后更新 ${game.updated_at ? formatTime(game.updated_at) : "暂无记录"}`;
+
+    const link = document.createElement("a");
+    link.className = "catalog-card-link";
+    link.href = game.dictionary_url || `/dict/${encodeURIComponent(game.name)}/all.json`;
+    link.textContent = "下载 all.json →";
+
+    card.append(head, name, count, countLabel, updated, link);
+    grid.append(card);
+  }
+}
+
+async function loadCatalog() {
+  const grid = $("#catalog-grid");
+  try {
+    const payload = await api("/stats");
+    state.catalog = Array.isArray(payload.games) ? payload.games : [];
+    renderCatalog();
+  } catch (error) {
+    if (!grid) return;
+    grid.replaceChildren();
+    const notice = document.createElement("p");
+    notice.className = "empty catalog-error";
+    notice.textContent = error.message || "统计暂时无法读取";
+    grid.append(notice);
+  }
 }
 
 async function api(path, options = {}) {
@@ -280,7 +351,7 @@ async function watchJob(jobId) {
         state.jobs.set(job.job_id, job);
         renderGameCards();
         if (!["queued", "running"].includes(job.status)) {
-          await loadLogs();
+          await Promise.all([loadLogs(), loadCatalog()]);
           return;
         }
       } catch (error) {
@@ -354,8 +425,7 @@ async function start() {
   $("#next-page").addEventListener("click", () => loadLogs({ append: true }));
   $("#detail-close").addEventListener("click", () => $("#detail-dialog").close());
   try {
-    await loadGames();
-    await loadLogs();
+    await Promise.all([loadGames(), loadLogs(), loadCatalog()]);
   } catch (error) {
     showNotice(error.message);
   }
