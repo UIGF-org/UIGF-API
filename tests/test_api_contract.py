@@ -333,6 +333,7 @@ class ApiContractTests(unittest.TestCase):
             result = force_refresh_local_data("genshin", FakeRedis())
 
         self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(result["item_count"], 2)
         self.assertEqual(result["package_item_counts"], {"genshin": 1, "ugc": 1, "genshinfull": 2})
         self.assertEqual(set(publish.call_args.args[0]), {"genshin", "ugc", "genshinfull"})
         self.assertEqual(

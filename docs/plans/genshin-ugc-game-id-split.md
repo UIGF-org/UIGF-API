@@ -63,6 +63,8 @@ flowchart TD
 
 `/refresh/genshin` 保持现有鉴权和后台任务契约。刷新任务完成一次抓取后，为三个数据包分别构建语言字典、`all.json` 和 `md5.json`。数据库事务提交前先推进三套 Redis 缓存命名空间，任一套无法失效时终止刷新并恢复已替换的文件。事务提交后再重建三套缓存，旧 generation 不会重新成为活跃读取命名空间，缓存重建失败会在刷新结果中报告。
 
+刷新日志的总条目数使用 `genshinfull` 的唯一条目数，分包条目数单独记录，避免组合包中的本体条目被重复计入总数。
+
 `/refresh/starrail` 和 `/refresh/zzz` 维持现有单游戏刷新流程。`ugc` 与 `genshinfull` 只作为读取数据包，不作为独立刷新入口。
 
 ### Read routes and administration

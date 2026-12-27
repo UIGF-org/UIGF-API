@@ -1128,9 +1128,14 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
         _finalize_artifacts(backups)
         backups = None
         logger.info("Refresh completed for %s", game)
+        total_item_count = (
+            package_item_counts.get("genshinfull", sum(package_item_counts.values()))
+            if game == "genshin"
+            else sum(package_item_counts.values())
+        )
         return {
             "status": "succeeded",
-            "item_count": sum(package_item_counts.values()),
+            "item_count": total_item_count,
             "package_item_counts": package_item_counts,
             "cache_invalidated": cache_invalidated,
         }
