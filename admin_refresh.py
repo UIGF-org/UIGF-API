@@ -79,6 +79,7 @@ class RefreshLogStore:
             "cache_invalidated": None,
             "error_summary": None,
             "request_source": request_source,
+            "heartbeat_at": None,
         }
         self._write_job(job)
         self.redis_client.zadd(
@@ -163,6 +164,40 @@ class RefreshLogStore:
                 return items, None
 
         return items, _encode_cursor(last_score) if last_score is not None else None
+
+    def reconcile_stale_jobs(
+        self, stale_seconds: int, now: datetime | None = None
+    ) -> int:
+        """Mark jobs whose worker heartbeat expired as interrupted."""
+        now = now or utc_now()
+        cutoff = now.timestamp() - max(stale_seconds, 1)
+        members = self.redis_client.zrangebyscore(
+            REFRESH_LOG_INDEX_KEY,
+            "-inf",
+            now.timestamp(),
+        )
+        reconciled = 0
+        for member in members:
+            if isinstance(member, bytes):
+                member = member.decode("utf-8")
+            job = self.get_job(str(member))
+            if not job or job.get("status") not in {"queued", "running"}:
+                continue
+            heartbeat = job.get("heartbeat_at") or job.get("started_at") or job.get("created_at")
+            try:
+                heartbeat_timestamp = datetime.fromisoformat(heartbeat).timestamp()
+            except (TypeError, ValueError):
+                continue
+            if heartbeat_timestamp > cutoff:
+                continue
+            self.update_job(
+                str(member),
+                status="failed",
+                finished_at=now.isoformat(),
+                error_summary="Worker heartbeat expired; refresh may have been interrupted",
+            )
+            reconciled += 1
+        return reconciled
 
     def cleanup_expired(self, now: datetime | None = None) -> int:
         now = now or utc_now()
