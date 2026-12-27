@@ -1,13 +1,17 @@
 # main.py
+import asyncio
 import os
 import json
 import hashlib
 import shutil
+import time
 import uuid
 from contextlib import asynccontextmanager
 from collections import OrderedDict
+from datetime import datetime, timezone
+from pathlib import Path
 from tempfile import NamedTemporaryFile
-from threading import Lock, RLock
+from threading import Event, Lock, RLock, Thread
 from typing import Dict, Generator, Optional
 
 import redis
@@ -19,15 +23,18 @@ from fastapi import (
     FastAPI,
     Header,
     HTTPException,
+    Query,
     Request,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from sentry_sdk.integrations.fastapi import FastApiIntegration
 from sentry_sdk.integrations.starlette import StarletteIntegration
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
+from admin_refresh import RefreshLogStore, utc_now_iso, positive_int_env
 from api_config import (
     ACCEPTED_LANGUAGES,
     CORE_LANGUAGES,
@@ -211,6 +218,35 @@ def get_db() -> Generator[Session, None, None]:
 # ---------------------------------------------------------------------
 # FASTAPI APP
 # ---------------------------------------------------------------------
+ADMIN_STATIC_DIR = Path(__file__).resolve().parent / "admin"
+
+
+async def _refresh_log_cleanup_loop(fastapi_app: FastAPI) -> None:
+    interval_seconds = positive_int_env(
+        "REFRESH_LOG_CLEANUP_INTERVAL_SECONDS", 3600
+    )
+    stale_seconds = positive_int_env(
+        "REFRESH_JOB_STALE_SECONDS",
+        positive_int_env("REFRESH_LOCK_TIMEOUT", 3600) * 2,
+    )
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            store = RefreshLogStore(fastapi_app.state.redis_client)
+            reconciled = await asyncio.to_thread(
+                store.reconcile_stale_jobs, stale_seconds
+            )
+            removed = await asyncio.to_thread(store.cleanup_expired)
+            if reconciled:
+                logger.warning("Marked %d abandoned refresh jobs as failed", reconciled)
+            if removed:
+                logger.info("Removed %d expired refresh log records", removed)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Refresh log cleanup failed")
+
+
 @asynccontextmanager
 async def lifespan(fastapi_app: FastAPI):
     redis_host = os.getenv("REDIS_HOST", "redis")
@@ -224,9 +260,16 @@ async def lifespan(fastapi_app: FastAPI):
     )
     fastapi_app.state.redis_client = redis.Redis(connection_pool=fastapi_app.state.redis_pool)
     logger.info("Connected to Redis")
+    cleanup_task = asyncio.create_task(_refresh_log_cleanup_loop(fastapi_app))
+    fastapi_app.state.refresh_log_cleanup_task = cleanup_task
     try:
         yield
     finally:
+        cleanup_task.cancel()
+        try:
+            await cleanup_task
+        except asyncio.CancelledError:
+            pass
         fastapi_app.state.redis_pool.disconnect()
 
 
@@ -264,6 +307,233 @@ async def root():
 def healthz():
     """Liveness endpoint used by the container health check."""
     return {"status": "ok"}
+
+
+# ---------- maintenance dashboard -----------------------------------
+def _admin_redis_client(request: Request):
+    redis_client = getattr(request.app.state, "redis_client", None)
+    if redis_client is None:
+        raise HTTPException(status_code=503, detail="Redis is unavailable")
+    return redis_client
+
+
+def _admin_timestamp(value: datetime | None) -> float | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.timestamp()
+
+
+def _refresh_error_summary(exc: Exception) -> str:
+    message = str(exc).strip()
+    summary = f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+    return summary[:500]
+
+
+def _safe_update_refresh_log(redis_client, job_id: str, **fields):
+    for attempt in range(3):
+        try:
+            return RefreshLogStore(redis_client).update_job(job_id, **fields)
+        except Exception:
+            if attempt == 2:
+                logger.exception("Failed to update refresh log %s", job_id)
+            else:
+                logger.warning(
+                    "Retrying refresh log update %s after failure (%d/3)",
+                    job_id,
+                    attempt + 1,
+                )
+                time.sleep(0.2 * (2 ** attempt))
+    return None
+
+
+def _safe_finalize_refresh_log(redis_client, job_id: str, worker_id: str, **fields):
+    for attempt in range(3):
+        try:
+            return RefreshLogStore(redis_client).update_active_job(
+                job_id, worker_id, **fields
+            )
+        except Exception:
+            if attempt == 2:
+                logger.exception("Failed to finalize refresh log %s", job_id)
+            else:
+                logger.warning(
+                    "Retrying refresh log finalization %s after failure (%d/3)",
+                    job_id,
+                    attempt + 1,
+                )
+                time.sleep(0.2 * (2 ** attempt))
+    return False
+
+
+def _run_managed_refresh_job(game: str, job_id: str, redis_client) -> None:
+    started_at = utc_now_iso()
+    start_time = time.perf_counter()
+    heartbeat_stop = Event()
+    worker_id = uuid.uuid4().hex
+
+    def heartbeat() -> None:
+        while not heartbeat_stop.wait(30):
+            try:
+                RefreshLogStore(redis_client).heartbeat_job(job_id, utc_now_iso())
+            except Exception:
+                logger.exception("Failed to update refresh heartbeat %s", job_id)
+
+    _safe_update_refresh_log(
+        redis_client,
+        job_id,
+        status="running",
+        started_at=started_at,
+        heartbeat_at=started_at,
+        worker_id=worker_id,
+    )
+    heartbeat_thread = Thread(target=heartbeat, name=f"refresh-heartbeat-{job_id}", daemon=True)
+    heartbeat_thread.start()
+    try:
+        result = force_refresh_local_data(game, redis_client)
+        result = result if isinstance(result, dict) else {}
+        status = result.get("status", "succeeded")
+        fields = {
+            "status": status,
+            "finished_at": utc_now_iso(),
+            "heartbeat_at": utc_now_iso(),
+            "duration_ms": round((time.perf_counter() - start_time) * 1000, 2),
+        }
+        for name in ("item_count", "cache_invalidated", "error_summary"):
+            if name in result:
+                fields[name] = result[name]
+        if status == "succeeded" and result.get("cache_invalidated") is False:
+            fields["error_summary"] = (
+                "Refresh completed, but cache invalidation was not confirmed"
+            )
+        if not _safe_finalize_refresh_log(redis_client, job_id, worker_id, **fields):
+            logger.warning("Refresh job %s was already reconciled before completion", job_id)
+    except Exception as exc:
+        logger.exception("Managed refresh failed for %s (%s)", game, job_id)
+        if not _safe_finalize_refresh_log(
+            redis_client,
+            job_id,
+            worker_id,
+            status="failed",
+            finished_at=utc_now_iso(),
+            heartbeat_at=utc_now_iso(),
+            duration_ms=round((time.perf_counter() - start_time) * 1000, 2),
+            error_summary=_refresh_error_summary(exc),
+        ):
+            logger.warning("Refresh job %s was already reconciled after failure", job_id)
+    finally:
+        heartbeat_stop.set()
+        heartbeat_thread.join(timeout=1)
+
+
+@app.get("/admin", include_in_schema=False)
+async def admin_dashboard_redirect():
+    return RedirectResponse(url="/admin/")
+
+
+@app.get("/admin/api/games", tags=["admin"])
+def admin_games():
+    return {
+        "games": [
+            {"name": game, "id": game_id}
+            for game, game_id in game_name_id_map.items()
+        ],
+        "retention_days": positive_int_env("REFRESH_LOG_RETENTION_DAYS", 15),
+    }
+
+
+@app.post("/admin/api/refresh/{game}", status_code=202, tags=["admin"])
+def admin_start_refresh(
+    game: str,
+    background_tasks: BackgroundTasks,
+    request: Request,
+):
+    if game not in game_name_id_map:
+        raise HTTPException(status_code=404, detail="Game not supported")
+
+    redis_client = _admin_redis_client(request)
+    try:
+        job = RefreshLogStore(redis_client).create_job(game)
+    except Exception as exc:
+        logger.exception("Failed to create refresh log for %s", game)
+        raise HTTPException(status_code=503, detail="Refresh log store is unavailable") from exc
+
+    background_tasks.add_task(
+        _run_managed_refresh_job,
+        game,
+        job["job_id"],
+        redis_client,
+    )
+    return JSONResponse(
+        status_code=202,
+        content={
+            "job_id": job["job_id"],
+            "game": game,
+            "status": job["status"],
+        },
+    )
+
+
+@app.get("/admin/api/refresh/logs", tags=["admin"])
+def admin_refresh_logs(
+    request: Request,
+    game: Optional[str] = Query(default=None),
+    status: Optional[str] = Query(default=None),
+    start: Optional[datetime] = Query(default=None, alias="from"),
+    end: Optional[datetime] = Query(default=None, alias="to"),
+    limit: int = Query(default=50, ge=1, le=100),
+    cursor: Optional[str] = Query(default=None),
+):
+    if game is not None and game not in game_name_id_map:
+        raise HTTPException(status_code=404, detail="Game not supported")
+    if status is not None and status not in {
+        "queued",
+        "running",
+        "succeeded",
+        "failed",
+        "skipped_locked",
+        "unknown",
+    }:
+        raise HTTPException(status_code=400, detail="Refresh status not supported")
+
+    redis_client = _admin_redis_client(request)
+    try:
+        items, next_cursor = RefreshLogStore(redis_client).list_jobs(
+            game=game,
+            status=status,
+            start_timestamp=_admin_timestamp(start),
+            end_timestamp=_admin_timestamp(end),
+            limit=limit,
+            cursor=cursor,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Failed to read refresh logs")
+        raise HTTPException(status_code=503, detail="Refresh log store is unavailable") from exc
+    return {"items": items, "next_cursor": str(next_cursor) if next_cursor is not None else None}
+
+
+@app.get("/admin/api/refresh/{job_id}", tags=["admin"])
+def admin_refresh_status(job_id: str, request: Request):
+    redis_client = _admin_redis_client(request)
+    try:
+        store = RefreshLogStore(redis_client)
+        job = store.get_job(job_id)
+        if job and job.get("status") in {"queued", "running"}:
+            stale_seconds = positive_int_env(
+                "REFRESH_JOB_STALE_SECONDS",
+                positive_int_env("REFRESH_LOCK_TIMEOUT", 3600) * 2,
+            )
+            store.reconcile_job_if_stale(job_id, stale_seconds)
+            job = store.get_job(job_id)
+    except Exception as exc:
+        logger.exception("Failed to read refresh log %s", job_id)
+        raise HTTPException(status_code=503, detail="Refresh log store is unavailable") from exc
+    if job is None:
+        raise HTTPException(status_code=404, detail="Refresh job not found")
+    return job
 
 
 # ---------- translate -------------------------------------------------
@@ -653,7 +923,7 @@ def source_metadata(game: str):
 
 # ---------- refresh ---------------------------------------------------
 @app.get("/refresh/{game}", tags=["refresh"])
-async def refresh(
+def refresh(
         game: str,
         background_tasks: BackgroundTasks,
         request: Request,
@@ -666,9 +936,20 @@ async def refresh(
     if x_uigf_token != TOKEN:
         raise HTTPException(status_code=403, detail="Token not accepted")
 
-    redis_client = redis.Redis.from_pool(request.app.state.redis_pool)
+    redis_client = _admin_redis_client(request)
     logger.info("Received refresh request for %s", game)
-    background_tasks.add_task(force_refresh_local_data, game, redis_client)
+    try:
+        job = RefreshLogStore(redis_client).create_job(game, request_source="legacy")
+    except Exception:
+        logger.exception("Failed to create refresh log for legacy request %s", game)
+        background_tasks.add_task(force_refresh_local_data, game, redis_client)
+    else:
+        background_tasks.add_task(
+            _run_managed_refresh_job,
+            game,
+            job["job_id"],
+            redis_client,
+        )
     return {"status": "Background refresh task added"}
 
 
@@ -676,13 +957,15 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
     local_lock = _refresh_locks.setdefault(game, Lock())
     if not local_lock.acquire(blocking=False):
         logger.warning("Refresh already running for %s", game)
-        return
+        return {"status": "skipped_locked", "error_summary": "Refresh already running"}
 
     distributed_lock = None
     distributed_lock_acquired = False
     db = None
     backups = None
     db_committed = False
+    item_count = 0
+    cache_invalidated = False
     try:
         try:
             distributed_lock = redis_client.lock(
@@ -692,7 +975,10 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
             )
             if not distributed_lock.acquire(blocking=False):
                 logger.warning("Refresh already running on another instance for %s", game)
-                return
+                return {
+                    "status": "skipped_locked",
+                    "error_summary": "Refresh already running on another instance",
+                }
             distributed_lock_acquired = True
         except Exception as exc:
             logger.warning("Redis refresh lock unavailable for %s: %s", game, exc)
@@ -707,11 +993,15 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
             localization_dict, game_id = fetch_zzz_update(), 3
         else:
             logger.error("Unsupported game: %s", game)
-            return
+            return {
+                "status": "failed",
+                "error_summary": f"Unsupported game: {game}",
+            }
 
         if game == "zzz":
             localization_dict = _filter_unnamed_localization(localization_dict)
         _validate_localization_payload(localization_dict)
+        item_count = len(localization_dict)
         logger.info("Fetched %d items for %s", len(localization_dict), game)
         language_dicts = {
             language: _build_language_dict(language, localization_dict)
@@ -749,6 +1039,11 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
         _finalize_artifacts(backups)
         backups = None
         logger.info("Refresh completed for %s", game)
+        return {
+            "status": "succeeded",
+            "item_count": item_count,
+            "cache_invalidated": cache_invalidated,
+        }
     except Exception:
         if db is not None:
             db.rollback()
@@ -813,6 +1108,15 @@ async def trigger_error():
     if os.getenv("DEBUG") != "1":
         raise HTTPException(status_code=404, detail="Not found")
     1 / 0  # deliberate ZeroDivisionError to test Sentry
+
+
+# Keep the static dashboard mount after API routes so /admin/api/* routes win.
+if ADMIN_STATIC_DIR.is_dir():
+    app.mount(
+        "/admin",
+        StaticFiles(directory=str(ADMIN_STATIC_DIR), html=True),
+        name="admin-dashboard",
+    )
 
 
 # ---------- startup ---------------------------------------------------
