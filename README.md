@@ -14,7 +14,7 @@ Translation API for UIGF-Org, to provide fundamental i18n data for software usin
 
 - The liveness endpoint is `GET /healthz`.
 - A refresh requires the `x-uigf-token` header and runs in the existing background task flow.
-- The maintenance dashboard is available at `/admin/` when the service is placed behind Cloudflare Zero Trust. It provides per-game refresh controls for Genshin, Star Rail, and Zenless Zone Zero, plus filtered refresh logs.
+- The maintenance dashboard is available at `/admin/` when the service is placed behind Cloudflare Zero Trust. It provides refresh controls for Genshin, Star Rail, and Zenless Zone Zero, plus filtered refresh logs. The Genshin refresh updates all three Genshin data packages in one job.
 - Dashboard refreshes use the `/admin/api` routes and return a `job_id`. The dashboard routes rely on the external Zero Trust boundary. The existing `/refresh/{game}` route continues to require `x-uigf-token` for AstrBot and other API clients.
 - The dashboard API exposes `POST /admin/api/refresh/{game}`, `GET /admin/api/refresh/{job_id}`, and `GET /admin/api/refresh/logs`. Logs can be filtered by game, status, and time range.
 - Refresh logs are stored in Redis with structured job state and are removed after `REFRESH_LOG_RETENTION_DAYS` days. The default is 15 days. Cleanup runs every `REFRESH_LOG_CLEANUP_INTERVAL_SECONDS` seconds, which defaults to one hour.
@@ -28,6 +28,19 @@ Translation API for UIGF-Org, to provide fundamental i18n data for software usin
 - The Compose deployment uses a Redis 8 image so persistent volumes created by the previous `redis:latest` deployment remain readable. Back up the Redis volume before changing the Redis major version.
 - Star Rail refreshes use the public [Dimbreath TurnBasedGameData](https://gitlab.com/Dimbreath/turnbasedgamedata) source. The refresh validates IDs, name hashes, localized text, and the source commit before publishing a new dictionary set. If fetching, validation, database insertion, or publication fails, the previous dictionary set is restored.
 - Star Rail source metadata is available at `GET /source/starrail`. It records the upstream commit, fetched time, item count, languages, and the exact source files used. `STARRAIL_FETCH_WORKERS` controls bounded TextMap download parallelism and defaults to `4`.
+
+## Genshin data packages
+
+The translation, identify, dictionary, and checksum endpoints accept these Genshin package IDs:
+
+- `genshin` (`game_id=1`) contains Genshin Impact characters and weapons from `Avatar/*` and `Weapon.json`.
+- `ugc` (`game_id=4`) contains Thousand Stars Encounter entries from `BeyondItem.json`.
+- `genshinfull` (`game_id=5`) contains the union of `genshin` and `ugc`.
+
+The existing `game_id` values for `genshin`, `starrail`, and `zzz` remain unchanged. `ugc` and `genshinfull` are read-only package IDs. Use `/refresh/genshin` to fetch the source ZIP once and update all three Genshin packages together. The refresh endpoint does not accept `ugc` or `genshinfull` as independent refresh targets.
+
+After deploying the package split, run one controlled `/refresh/genshin` request. This rebuilds the existing `game_id=1` and `dict/genshin` data without UGC entries, then creates the `ugc` and `genshinfull` database partitions and dictionary directories.
+Before that refresh, package dictionary requests return `404` instead of creating empty dictionary files.
 
 ## Live Version
 UIGF-API is currently running on [https://api.uigf.org](https://api.uigf.org) and accelerated by [Cloudflare](https://www.cloudflare.com/)

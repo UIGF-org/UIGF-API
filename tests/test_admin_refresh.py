@@ -179,6 +179,38 @@ class RefreshLogStoreTests(unittest.TestCase):
 
 
 class AdminRouteTests(unittest.TestCase):
+    def test_admin_games_marks_read_only_genshin_packages(self):
+        with TestClient(app) as client:
+            response = client.get("/admin/api/games")
+
+        self.assertEqual(response.status_code, 200)
+        games = {item["name"]: item for item in response.json()["games"]}
+        self.assertTrue(games["genshin"]["refreshable"])
+        self.assertFalse(games["ugc"]["refreshable"])
+        self.assertFalse(games["genshinfull"]["refreshable"])
+
+    def test_admin_refresh_rejects_read_only_genshin_packages(self):
+        with (
+            patch("main._admin_redis_client", return_value=FakeRedis()),
+            TestClient(app) as client,
+        ):
+            ugc_response = client.post("/admin/api/refresh/ugc")
+            full_response = client.post("/admin/api/refresh/genshinfull")
+
+        self.assertEqual(ugc_response.status_code, 404)
+        self.assertEqual(full_response.status_code, 404)
+
+    def test_admin_logs_accept_read_only_genshin_package_filters(self):
+        with (
+            patch("main._admin_redis_client", return_value=FakeRedis()),
+            TestClient(app) as client,
+        ):
+            ugc_response = client.get("/admin/api/refresh/logs?game=ugc")
+            full_response = client.get("/admin/api/refresh/logs?game=genshinfull")
+
+        self.assertEqual(ugc_response.status_code, 200)
+        self.assertEqual(full_response.status_code, 200)
+
     def test_admin_refresh_returns_job_id_without_application_token(self):
         redis_client = FakeRedis()
         with (
@@ -248,6 +280,20 @@ class AdminRouteTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 403)
 
+    def test_legacy_refresh_rejects_read_only_genshin_packages(self):
+        with (
+            patch("main.TOKEN", "expected-token"),
+            TestClient(app) as client,
+        ):
+            headers = {"x-uigf-token": "expected-token"}
+            ugc_response = client.get("/refresh/ugc", headers=headers)
+            full_response = client.get("/refresh/genshinfull", headers=headers)
+
+        self.assertEqual(ugc_response.status_code, 403)
+        self.assertEqual(full_response.status_code, 403)
+        self.assertEqual(ugc_response.json()["detail"], "Game name not accepted")
+        self.assertEqual(full_response.json()["detail"], "Game name not accepted")
+
     def test_legacy_refresh_creates_a_log_while_preserving_response(self):
         redis_client = FakeRedis()
         with (
@@ -277,6 +323,7 @@ class AdminRouteTests(unittest.TestCase):
         with patch("main.force_refresh_local_data", return_value={
             "status": "succeeded",
             "item_count": 42,
+            "package_item_counts": {"genshin": 10, "ugc": 12, "genshinfull": 20},
             "cache_invalidated": True,
         }):
             _run_managed_refresh_job("genshin", success["job_id"], redis_client)
@@ -296,6 +343,10 @@ class AdminRouteTests(unittest.TestCase):
         failure_payload = store.get_job(failure["job_id"])
         self.assertEqual(success_payload["status"], "succeeded")
         self.assertEqual(success_payload["item_count"], 42)
+        self.assertEqual(
+            success_payload["package_item_counts"],
+            {"genshin": 10, "ugc": 12, "genshinfull": 20},
+        )
         self.assertTrue(success_payload["cache_invalidated"])
         self.assertEqual(warning_payload["status"], "succeeded")
         self.assertIn("cache invalidation", warning_payload["error_summary"])

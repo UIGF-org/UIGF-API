@@ -1,8 +1,12 @@
 const GAME_LABELS = {
   genshin: "原神",
+  ugc: "千星奇遇",
+  genshinfull: "原神 + 千星奇遇",
   starrail: "崩坏：星穹铁道",
   zzz: "绝区零",
 };
+
+const REFRESHABLE_GAME_NAMES = new Set(["genshin", "starrail", "zzz"]);
 
 const STATUS_LABELS = {
   queued: "等待中",
@@ -28,6 +32,12 @@ const $ = (selector) => document.querySelector(selector);
 
 function gameLabel(game) {
   return GAME_LABELS[game] || game;
+}
+
+function isRefreshableGame(game) {
+  return game?.refreshable === true || (
+    game?.refreshable === undefined && REFRESHABLE_GAME_NAMES.has(game?.name)
+  );
 }
 
 function formatTime(value) {
@@ -209,7 +219,9 @@ function applyFilters() {
 function openConfirm(game) {
   const dialog = $("#confirm-dialog");
   $("#confirm-title").textContent = `确认刷新${gameLabel(game)}？`;
-  $("#confirm-copy").textContent = "刷新会抓取上游数据并更新本地字典。运行期间同一游戏无法再次提交。";
+  $("#confirm-copy").textContent = game === "genshin"
+    ? "本次刷新会抓取一次上游数据，并同步更新 genshin、ugc、genshinfull 三套原神字典。运行期间无法再次提交原神刷新。"
+    : "刷新会抓取上游数据并更新本地字典。运行期间同一游戏无法再次提交。";
   const submit = $("#confirm-submit");
   const handler = async (event) => {
     if (event.submitter?.value !== "confirm") return;
@@ -279,6 +291,7 @@ function openDetail(job) {
     ["结束时间", formatTime(job.finished_at)],
     ["耗时", formatDuration(job.duration_ms)],
     ["更新条目", job.item_count ?? "—"],
+    ["分包条目", job.package_item_counts ? JSON.stringify(job.package_item_counts) : "—"],
     ["缓存处理", job.cache_invalidated === null ? "—" : job.cache_invalidated ? "已刷新" : "未刷新"],
     ["错误摘要", job.error_summary || "—"],
   ];
@@ -294,13 +307,17 @@ function openDetail(job) {
 
 async function loadGames() {
   const payload = await api("/admin/api/games");
-  state.games = payload.games || [];
+  state.games = (payload.games || []).filter(isRefreshableGame);
   $("#log-retention").textContent = `${payload.retention_days || 15} 天`;
   const select = $("#filter-game");
-  for (const game of state.games) {
+  const logGames = new Set([
+    ...Object.keys(GAME_LABELS),
+    ...(payload.games || []).map((game) => game.name),
+  ]);
+  for (const game of logGames) {
     const option = document.createElement("option");
-    option.value = game.name;
-    option.textContent = gameLabel(game.name);
+    option.value = game;
+    option.textContent = gameLabel(game);
     select.append(option);
   }
   renderGameCards();

@@ -9,7 +9,7 @@ from api_config import ACCEPTED_LANGUAGES
 class TranslateRequest(BaseModel):
     type: Literal["reverse", "normal"]
     lang: Literal[*ACCEPTED_LANGUAGES]
-    game: Literal["genshin", "starrail", "zzz"]
+    game: Literal["genshin", "starrail", "zzz", "ugc", "genshinfull"]
     item_name: Optional[str] = None
     item_id: Optional[str] = None
 

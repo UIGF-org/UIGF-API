@@ -94,6 +94,7 @@ class RefreshLogStore:
             "finished_at": None,
             "duration_ms": None,
             "item_count": None,
+            "package_item_counts": None,
             "cache_invalidated": None,
             "error_summary": None,
             "request_source": request_source,

@@ -37,7 +37,10 @@ GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
 SNAP_METADATA_LANGS = ["CHS", "CHT", "DE", "EN", "ES", "FR", "ID", "IT", "JP", "KR", "PT", "RU", "TH", "TR", "VI"]
 SNAP_METADATA_ZIP_URL = "https://github.com/DGP-Studio/Snap.Metadata/archive/refs/heads/main.zip"
 SNAP_METADATA_ZIP_PREFIX = "Snap.Metadata-main"  # Folder name inside the zip
-SNAP_METADATA_ITEM_FILES = ("Weapon.json", "BeyondItem.json")
+SNAP_METADATA_BASE_ITEM_FILES = ("Weapon.json",)
+SNAP_METADATA_UGC_ITEM_FILES = ("BeyondItem.json",)
+# Retain the old constant for callers that imported the combined source list.
+SNAP_METADATA_ITEM_FILES = SNAP_METADATA_BASE_ITEM_FILES + SNAP_METADATA_UGC_ITEM_FILES
 FETCH_TIMEOUT = httpx.Timeout(120.0, connect=15.0)
 FETCH_RETRIES = 5
 FETCH_RETRY_BACKOFF_SECONDS = 1.0
@@ -176,48 +179,105 @@ def _read_named_items_from_zip(zf: zipfile.ZipFile, path: str) -> dict[int, str]
     return items
 
 
+def _merge_named_items(
+    target: dict[int, str], source: Mapping[int, str], *, source_name: str
+) -> None:
+    """Merge item names while rejecting conflicting IDs from one game package."""
+    for item_id, item_name in source.items():
+        previous_name = target.get(item_id)
+        if previous_name is not None and previous_name != item_name:
+            raise SourceDataError(
+                f"Conflicting names for item ID {item_id} in {source_name}: "
+                f"{previous_name!r} != {item_name!r}"
+            )
+        target[item_id] = item_name
+
+
 def _collect_genshin_language_items(
-    zf: zipfile.ZipFile, lang: str, avatar_ids: list[str]
+    zf: zipfile.ZipFile,
+    lang: str,
+    avatar_ids: list[str],
+    *,
+    item_files: tuple[str, ...] = SNAP_METADATA_ITEM_FILES,
+    include_avatars: bool = True,
 ) -> dict[int, str]:
-    """Collect translated Genshin item names for one language."""
+    """Collect translated Genshin item names for one package and language."""
     this_lang_id_to_name: dict[int, str] = {}
 
-    for item_file in SNAP_METADATA_ITEM_FILES:
+    for item_file in item_files:
         item_path = f"{SNAP_METADATA_ZIP_PREFIX}/Genshin/{lang}/{item_file}"
-        this_lang_id_to_name.update(_read_named_items_from_zip(zf, item_path))
+        _merge_named_items(
+            this_lang_id_to_name,
+            _read_named_items_from_zip(zf, item_path),
+            source_name=item_path,
+        )
 
-    for avatar_id in avatar_ids:
-        avatar_path = f"{SNAP_METADATA_ZIP_PREFIX}/Genshin/{lang}/Avatar/{avatar_id}.json"
-        avatar_data = _read_json_from_zip(zf, avatar_path)
-        if not isinstance(avatar_data, dict):
-            continue
+    if include_avatars:
+        for avatar_id in avatar_ids:
+            avatar_path = f"{SNAP_METADATA_ZIP_PREFIX}/Genshin/{lang}/Avatar/{avatar_id}.json"
+            avatar_data = _read_json_from_zip(zf, avatar_path)
+            if not isinstance(avatar_data, dict):
+                continue
 
-        avatar_name = avatar_data.get("Name", "")
-        avatar_id_int = avatar_data.get("Id")
-        if not avatar_name or avatar_id_int is None:
-            continue
+            avatar_name = avatar_data.get("Name", "")
+            avatar_id_int = avatar_data.get("Id")
+            if not avatar_name or avatar_id_int is None:
+                continue
 
-        try:
-            avatar_id_int = int(avatar_id_int)
-        except (TypeError, ValueError):
-            logger.warning("Skipping avatar with invalid ID in %s: %r", avatar_path, avatar_id_int)
-            continue
+            try:
+                avatar_id_int = int(avatar_id_int)
+            except (TypeError, ValueError):
+                logger.warning("Skipping avatar with invalid ID in %s: %r", avatar_path, avatar_id_int)
+                continue
 
-        if avatar_id_int <= 0:
-            continue
-        this_lang_id_to_name[avatar_id_int] = avatar_name
+            if avatar_id_int <= 0:
+                continue
+            _merge_named_items(
+                this_lang_id_to_name,
+                {avatar_id_int: avatar_name},
+                source_name=avatar_path,
+            )
 
     return this_lang_id_to_name
 
 
-def fetch_genshin_impact_update():
+def _build_genshin_package_localizations(
+    language_items: Mapping[str, Mapping[str, Mapping[int, str]]],
+) -> dict[str, dict[int, dict[str, str]]]:
+    """Build base, UGC, and combined localization maps from language data."""
+    package_names = ("genshin", "ugc", "genshinfull")
+    package_ids: dict[str, set[int]] = {
+        package_name: set(language_items["CHS"][package_name])
+        for package_name in package_names
+    }
+    package_localizations: dict[str, dict[int, dict[str, str]]] = {}
+
+    for package_name in package_names:
+        localization: dict[int, dict[str, str]] = {}
+        for item_id in package_ids[package_name]:
+            if item_id in DEPRECATED_ID:
+                logger.warning("Item ID %s is deprecated, skipping...", item_id)
+                continue
+            localization[item_id] = {
+                lang.lower(): language_items[lang][package_name].get(item_id, "")
+                for lang in SNAP_METADATA_LANGS
+            }
+        package_localizations[package_name] = localization
+
+    return package_localizations
+
+
+def fetch_genshin_updates() -> dict[str, dict[int, dict[str, str]]]:
     """
-    Fetch Genshin Impact item data from Snap.Metadata.
-    
+    Fetch Genshin Impact and UGC item data from one Snap.Metadata ZIP.
+
+    The returned mapping contains the base Genshin package, the UGC package,
+    and their combined package. The ZIP is downloaded and opened only once.
+
     Optimization strategy:
     - Download the entire repository as a ZIP file (1 HTTP request)
     - Extract and process files in memory
-    - Merge weapon, BeyondItem, and avatar metadata into one translation map
+    - Reuse each language pass to build three translation maps
     
     This reduces ~1600+ HTTP requests to just 1 request + local I/O operations.
     """
@@ -235,7 +295,7 @@ def fetch_genshin_impact_update():
     logger.info(f"Downloaded ZIP file: {len(zip_data) / 1024 / 1024:.2f} MB")
     
     # Step 2: Open ZIP in memory and extract data
-    id_to_name: dict[str, dict[int, str]] = {}
+    language_items: dict[str, dict[str, dict[int, str]]] = {}
     
     with zipfile.ZipFile(io.BytesIO(zip_data), 'r') as zf:
         # Get avatar IDs from CHS Meta.json
@@ -252,29 +312,63 @@ def fetch_genshin_impact_update():
         ]
         logger.info(f"Found {len(avatar_ids)} avatar IDs from Meta.json")
         
-        # Process each language
+        # Process each language. Base Genshin contains weapons and avatars,
+        # while UGC contains BeyondItem entries. Ownership is tracked across
+        # every language before the combined package is built so that an ID
+        # cannot silently move between packages when one translation is absent.
+        base_item_ids: set[int] = set()
+        ugc_item_ids: set[int] = set()
         for lang in SNAP_METADATA_LANGS:
-            this_lang_id_to_name = _collect_genshin_language_items(zf, lang, avatar_ids)
-            id_to_name[lang] = this_lang_id_to_name
-            logger.debug(f"Processed {lang}: {len(this_lang_id_to_name)} items")
-    
-    # Step 3: Build response
-    all_item_ids = id_to_name["CHS"].keys()
-    logger.info(f"Fetched total {len(all_item_ids)} unique item IDs from Genshin Impact Snap.Metadata")
-    
-    resp = {}
-    for item_id in all_item_ids:
-        if item_id in DEPRECATED_ID:
-            logger.warning(f"Item ID {item_id} is deprecated, skipping...")
-            continue
-        lang_dict = {}
-        for lang in SNAP_METADATA_LANGS:
-            item_name = id_to_name[lang].get(item_id, "")
-            lang_code = lang.lower()
-            lang_dict[lang_code] = item_name
-        resp[item_id] = lang_dict
-    
-    return resp
+            base_items = _collect_genshin_language_items(
+                zf,
+                lang,
+                avatar_ids,
+                item_files=SNAP_METADATA_BASE_ITEM_FILES,
+                include_avatars=True,
+            )
+            ugc_items = _collect_genshin_language_items(
+                zf,
+                lang,
+                avatar_ids,
+                item_files=SNAP_METADATA_UGC_ITEM_FILES,
+                include_avatars=False,
+            )
+            overlapping_item_ids = (base_item_ids | set(base_items)) & (
+                ugc_item_ids | set(ugc_items)
+            )
+            if overlapping_item_ids:
+                raise SourceDataError(
+                    "Item IDs are present in both Genshin and UGC packages: "
+                    + ", ".join(str(item_id) for item_id in sorted(overlapping_item_ids))
+                )
+            base_item_ids.update(base_items)
+            ugc_item_ids.update(ugc_items)
+            full_items = dict(base_items)
+            _merge_named_items(full_items, ugc_items, source_name=f"{lang} UGC package")
+            language_items[lang] = {
+                "genshin": base_items,
+                "ugc": ugc_items,
+                "genshinfull": full_items,
+            }
+            logger.debug(
+                "Processed %s: genshin=%d, ugc=%d, genshinfull=%d",
+                lang,
+                len(base_items),
+                len(ugc_items),
+                len(full_items),
+            )
+
+    packages = _build_genshin_package_localizations(language_items)
+    logger.info(
+        "Fetched Genshin packages: genshin=%d, ugc=%d, genshinfull=%d",
+        *(len(packages[name]) for name in ("genshin", "ugc", "genshinfull")),
+    )
+    return packages
+
+
+def fetch_genshin_impact_update() -> dict[int, dict[str, str]]:
+    """Compatibility wrapper returning the combined Genshin package."""
+    return fetch_genshin_updates()["genshinfull"]
 
 
 def _positive_int(value: Any, field_name: str) -> int:

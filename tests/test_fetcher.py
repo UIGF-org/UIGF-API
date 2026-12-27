@@ -1,11 +1,13 @@
 import io
 import json
-import zipfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
 import fetcher
 from fetcher import (
+    SNAP_METADATA_BASE_ITEM_FILES,
+    SNAP_METADATA_UGC_ITEM_FILES,
     STARRAIL_LANGUAGES,
     SourceDataError,
     _build_starrail_localization,
@@ -13,6 +15,7 @@ from fetcher import (
     _fetch_starrail_text_map,
     _read_named_items_from_zip,
     _validate_starrail_config,
+    fetch_genshin_updates,
     fetch_starrail_update_with_metadata,
 )
 
@@ -49,25 +52,48 @@ def _make_metadata_zip() -> zipfile.ZipFile:
     return zipfile.ZipFile(archive)
 
 
-def _make_metadata_zip_bytes() -> bytes:
+def _make_metadata_zip_bytes(
+    *,
+    include_conflicting_item: bool = False,
+    same_name_overlap: bool = False,
+    cross_language_overlap: bool = False,
+) -> bytes:
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as zf:
         zf.writestr(
             f"{ZIP_PREFIX}/Genshin/CHS/Meta.json",
             json.dumps({"Avatar/10000001": {}}),
         )
+        weapon_items = [{"Id": 11501, "Name": "测试武器"}]
+        if include_conflicting_item or same_name_overlap or cross_language_overlap:
+            weapon_items.append(
+                {
+                    "Id": 250001,
+                    "Name": "强曜片形" if same_name_overlap else "冲突武器",
+                }
+            )
         zf.writestr(
             f"{ZIP_PREFIX}/Genshin/CHS/Weapon.json",
-            json.dumps([{"Id": 11501, "Name": "测试武器"}]),
+            json.dumps(weapon_items),
         )
+        chs_ugc_items = [] if cross_language_overlap else [{"Id": 250001, "Name": "强曜片形"}]
         zf.writestr(
             f"{ZIP_PREFIX}/Genshin/CHS/BeyondItem.json",
-            json.dumps([{"Id": 250001, "Name": "强曜片形"}]),
+            json.dumps(chs_ugc_items),
         )
         zf.writestr(
             f"{ZIP_PREFIX}/Genshin/CHS/Avatar/10000001.json",
             json.dumps({"Id": 10000001, "Name": "测试角色"}),
         )
+        if cross_language_overlap:
+            zf.writestr(
+                f"{ZIP_PREFIX}/Genshin/EN/Weapon.json",
+                json.dumps([]),
+            )
+            zf.writestr(
+                f"{ZIP_PREFIX}/Genshin/EN/BeyondItem.json",
+                json.dumps([{"Id": 250001, "Name": "Cross language UGC"}]),
+            )
     return archive.getvalue()
 
 
@@ -88,20 +114,75 @@ class FetcherTests(unittest.TestCase):
             },
         )
 
-    def test_genshin_language_collection_includes_beyond_items(self):
+    def test_genshin_language_collection_separates_base_and_ugc_items(self):
         with _make_metadata_zip() as zf:
-            items = _collect_genshin_language_items(zf, "CHS", ["10000001"])
+            base_items = _collect_genshin_language_items(
+                zf,
+                "CHS",
+                ["10000001"],
+                item_files=SNAP_METADATA_BASE_ITEM_FILES,
+                include_avatars=True,
+            )
+            ugc_items = _collect_genshin_language_items(
+                zf,
+                "CHS",
+                ["10000001"],
+                item_files=SNAP_METADATA_UGC_ITEM_FILES,
+                include_avatars=False,
+            )
 
-        self.assertEqual(items[250001], "强曜片形")
-        self.assertEqual(items[250002], "宜享星章")
-        self.assertEqual(items[265587], "女性装扮·「权冠角弈」")
-        self.assertEqual(items[275579], "套装形录·「跃动甜橙」")
-        self.assertEqual(items[11501], "测试武器")
-        self.assertEqual(items[10000001], "测试角色")
+        self.assertNotIn(250001, base_items)
+        self.assertNotIn(10000001, ugc_items)
+        self.assertEqual(base_items[11501], "测试武器")
+        self.assertEqual(base_items[10000001], "测试角色")
+        self.assertEqual(ugc_items[250001], "强曜片形")
+        self.assertEqual(ugc_items[250002], "宜享星章")
+        self.assertEqual(ugc_items[265587], "女性装扮·「权冠角弈」")
+        self.assertEqual(ugc_items[275579], "套装形录·「跃动甜橙」")
 
-    def test_genshin_update_returns_beyond_items(self):
+    def test_genshin_updates_returns_three_packages_from_one_zip(self):
         class FakeResponse:
             content = _make_metadata_zip_bytes()
+
+            def raise_for_status(self):
+                return None
+
+        class FakeClient:
+            calls = 0
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, url):
+                type(self).calls += 1
+                return FakeResponse()
+
+        with (
+            patch.object(fetcher, "GITHUB_TOKEN", "test-token"),
+            patch.object(fetcher, "SNAP_METADATA_LANGS", ["CHS"]),
+            patch.object(fetcher.httpx, "Client", FakeClient),
+        ):
+            packages = fetch_genshin_updates()
+
+        self.assertEqual(FakeClient.calls, 1)
+        self.assertEqual(set(packages), {"genshin", "ugc", "genshinfull"})
+        self.assertEqual(packages["genshin"][11501], {"chs": "测试武器"})
+        self.assertEqual(packages["genshin"][10000001], {"chs": "测试角色"})
+        self.assertNotIn(250001, packages["genshin"])
+        self.assertEqual(packages["ugc"][250001], {"chs": "强曜片形"})
+        self.assertNotIn(11501, packages["ugc"])
+        self.assertEqual(packages["genshinfull"][11501], {"chs": "测试武器"})
+        self.assertEqual(packages["genshinfull"][250001], {"chs": "强曜片形"})
+
+    def test_genshin_updates_reject_conflicting_item_ids(self):
+        class FakeResponse:
+            content = _make_metadata_zip_bytes(include_conflicting_item=True)
 
             def raise_for_status(self):
                 return None
@@ -124,11 +205,64 @@ class FetcherTests(unittest.TestCase):
             patch.object(fetcher, "SNAP_METADATA_LANGS", ["CHS"]),
             patch.object(fetcher.httpx, "Client", FakeClient),
         ):
-            items = fetcher.fetch_genshin_impact_update()
+            with self.assertRaisesRegex(SourceDataError, "present in both"):
+                fetch_genshin_updates()
 
-        self.assertEqual(items[250001], {"chs": "强曜片形"})
-        self.assertEqual(items[11501], {"chs": "测试武器"})
-        self.assertEqual(items[10000001], {"chs": "测试角色"})
+    def test_genshin_updates_reject_same_name_package_overlap(self):
+        class FakeResponse:
+            content = _make_metadata_zip_bytes(same_name_overlap=True)
+
+            def raise_for_status(self):
+                return None
+
+        class FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, url):
+                return FakeResponse()
+
+        with (
+            patch.object(fetcher, "GITHUB_TOKEN", "test-token"),
+            patch.object(fetcher, "SNAP_METADATA_LANGS", ["CHS"]),
+            patch.object(fetcher.httpx, "Client", FakeClient),
+        ):
+            with self.assertRaisesRegex(SourceDataError, "present in both"):
+                fetch_genshin_updates()
+
+    def test_genshin_updates_reject_cross_language_package_overlap(self):
+        class FakeResponse:
+            content = _make_metadata_zip_bytes(cross_language_overlap=True)
+
+            def raise_for_status(self):
+                return None
+
+        class FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, url):
+                return FakeResponse()
+
+        with (
+            patch.object(fetcher, "GITHUB_TOKEN", "test-token"),
+            patch.object(fetcher, "SNAP_METADATA_LANGS", ["CHS", "EN"]),
+            patch.object(fetcher.httpx, "Client", FakeClient),
+        ):
+            with self.assertRaisesRegex(SourceDataError, "present in both"):
+                fetch_genshin_updates()
 
     def test_starrail_config_validation_requires_ids_and_hashes(self):
         valid = [{"AvatarID": 1001, "AvatarName": {"Hash": 12345}}]
