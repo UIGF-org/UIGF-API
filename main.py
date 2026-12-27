@@ -11,7 +11,7 @@ from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from threading import Lock, RLock
+from threading import Event, Lock, RLock, Thread
 from typing import Dict, Generator, Optional
 
 import redis
@@ -323,22 +323,44 @@ def _refresh_error_summary(exc: Exception) -> str:
 
 
 def _safe_update_refresh_log(redis_client, job_id: str, **fields):
-    try:
-        return RefreshLogStore(redis_client).update_job(job_id, **fields)
-    except Exception:
-        logger.exception("Failed to update refresh log %s", job_id)
-        return None
+    for attempt in range(3):
+        try:
+            return RefreshLogStore(redis_client).update_job(job_id, **fields)
+        except Exception:
+            if attempt == 2:
+                logger.exception("Failed to update refresh log %s", job_id)
+            else:
+                logger.warning(
+                    "Retrying refresh log update %s after failure (%d/3)",
+                    job_id,
+                    attempt + 1,
+                )
+                time.sleep(0.2 * (2 ** attempt))
+    return None
 
 
 def _run_managed_refresh_job(game: str, job_id: str, redis_client) -> None:
     started_at = utc_now_iso()
     start_time = time.perf_counter()
+    heartbeat_stop = Event()
+
+    def heartbeat() -> None:
+        while not heartbeat_stop.wait(30):
+            _safe_update_refresh_log(
+                redis_client,
+                job_id,
+                heartbeat_at=utc_now_iso(),
+            )
+
     _safe_update_refresh_log(
         redis_client,
         job_id,
         status="running",
         started_at=started_at,
+        heartbeat_at=started_at,
     )
+    heartbeat_thread = Thread(target=heartbeat, name=f"refresh-heartbeat-{job_id}", daemon=True)
+    heartbeat_thread.start()
     try:
         result = force_refresh_local_data(game, redis_client)
         result = result if isinstance(result, dict) else {}
@@ -346,6 +368,7 @@ def _run_managed_refresh_job(game: str, job_id: str, redis_client) -> None:
         fields = {
             "status": status,
             "finished_at": utc_now_iso(),
+            "heartbeat_at": utc_now_iso(),
             "duration_ms": round((time.perf_counter() - start_time) * 1000, 2),
         }
         for name in ("item_count", "cache_invalidated", "error_summary"):
@@ -359,9 +382,13 @@ def _run_managed_refresh_job(game: str, job_id: str, redis_client) -> None:
             job_id,
             status="failed",
             finished_at=utc_now_iso(),
+            heartbeat_at=utc_now_iso(),
             duration_ms=round((time.perf_counter() - start_time) * 1000, 2),
             error_summary=_refresh_error_summary(exc),
         )
+    finally:
+        heartbeat_stop.set()
+        heartbeat_thread.join(timeout=1)
 
 
 @app.get("/admin", include_in_schema=False)
@@ -420,7 +447,7 @@ def admin_refresh_logs(
     start: Optional[datetime] = Query(default=None, alias="from"),
     end: Optional[datetime] = Query(default=None, alias="to"),
     limit: int = Query(default=50, ge=1, le=100),
-    cursor: int = Query(default=0, ge=0),
+    cursor: Optional[str] = Query(default=None),
 ):
     if game is not None and game not in game_name_id_map:
         raise HTTPException(status_code=404, detail="Game not supported")
@@ -435,6 +462,11 @@ def admin_refresh_logs(
 
     redis_client = _admin_redis_client(request)
     try:
+        stale_seconds = positive_int_env(
+            "REFRESH_JOB_STALE_SECONDS",
+            positive_int_env("REFRESH_LOCK_TIMEOUT", 3600) * 2,
+        )
+        RefreshLogStore(redis_client).reconcile_stale_jobs(stale_seconds)
         items, next_cursor = RefreshLogStore(redis_client).list_jobs(
             game=game,
             status=status,
