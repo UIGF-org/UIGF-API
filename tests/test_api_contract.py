@@ -26,6 +26,7 @@ from main import (
     app,
     force_refresh_local_data,
     get_db,
+    get_checksum,
     identify_item_in_i18n,
     translate,
 )
@@ -231,6 +232,23 @@ class ApiContractTests(unittest.TestCase):
             )
         )
         self.assertIsNone(_translation_cache_get(("normal", 1, "chs", "旧值")))
+
+    def test_persisted_translation_cache_is_cleared_after_refresh_generation(self):
+        _clear_translation_cache()
+        generation = _advance_translation_cache_generation(1)
+        _translation_cache_set(
+            ("normal", 1, "chs", "旧值"),
+            223,
+            game_id=1,
+            generation=generation,
+        )
+
+        _advance_translation_cache_generation(1)
+
+        self.assertIsNone(_translation_cache_get(("normal", 1, "chs", "旧值")))
+
+    def test_checksum_route_is_synchronous_for_database_work(self):
+        self.assertFalse(inspect.iscoroutinefunction(get_checksum))
 
     def test_refresh_artifacts_include_source_record_without_hashing_it(self):
         language_dicts = {"chs": {"测试": 1001}, "en": {"Test": 1001}}

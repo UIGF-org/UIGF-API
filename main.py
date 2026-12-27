@@ -607,7 +607,7 @@ def translate(request_data: TranslateRequest, request: Request, db: Session = De
             }
             return TranslateResponse(item_id=[text_to_id.get(w, 0) for w in word_list])
 
-        cache_key = ("normal", game, lang, word)
+        cache_key = ("normal", persistent_game_id or game, lang, word)
         cache_generation = (
             _translation_cache_generation(persistent_game_id)
             if persistent_game_id is not None
@@ -664,7 +664,7 @@ def translate(request_data: TranslateRequest, request: Request, db: Session = De
             id_to_text = {str(iid): txt for iid, txt in rows}
             return TranslateResponse(item_name=[id_to_text.get(str(iid), "") for iid in item_id_list])
 
-        cache_key = ("reverse", game, lang, item_id)
+        cache_key = ("reverse", persistent_game_id or game, lang, item_id)
         cache_generation = (
             _translation_cache_generation(persistent_game_id)
             if persistent_game_id is not None
@@ -1296,7 +1296,7 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
 
 # ---------- checksum --------------------------------------------------
 @app.get("/md5/{game}", tags=["checksum"])
-async def get_checksum(game: str, background_tasks: BackgroundTasks):
+def get_checksum(game: str, background_tasks: BackgroundTasks):
     if not _is_supported_game(game):
         raise HTTPException(status_code=403, detail="Game name not accepted")
     if game == "genshinfull":
