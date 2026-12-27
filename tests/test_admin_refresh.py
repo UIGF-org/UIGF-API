@@ -53,11 +53,12 @@ class FakeRedis:
     def _entries(self, key, maximum, minimum, reverse=True):
         values = self.sorted_values.get(key, {})
         minimum = float("-inf") if minimum == "-inf" else float(minimum)
-        maximum = float("inf") if maximum == "+inf" else float(maximum)
+        exclusive_maximum = isinstance(maximum, str) and maximum.startswith("(")
+        maximum = float("inf") if maximum == "+inf" else float(maximum[1:] if exclusive_maximum else maximum)
         entries = [
             (member, score)
             for member, score in values.items()
-            if minimum <= score <= maximum
+            if minimum <= score and (score < maximum if exclusive_maximum else score <= maximum)
         ]
         return sorted(entries, key=lambda entry: entry[1], reverse=reverse)
 
@@ -83,6 +84,44 @@ class RefreshLogStoreTests(unittest.TestCase):
         removed = store.cleanup_expired(now=utc_now() + timedelta(days=16))
         self.assertEqual(removed, 2)
         self.assertIsNone(store.get_job(first["job_id"]))
+
+
+    def test_cursor_avoids_repeating_jobs_after_new_insert(self):
+        redis_client = FakeRedis()
+        store = RefreshLogStore(redis_client)
+        first = store.create_job("genshin")
+        second = store.create_job("genshin")
+        third = store.create_job("genshin")
+        redis_client.sorted_values[REFRESH_LOG_INDEX_KEY] = {
+            first["job_id"]: 3.0,
+            second["job_id"]: 2.0,
+            third["job_id"]: 1.0,
+        }
+
+        page, cursor = store.list_jobs(limit=2)
+        self.assertEqual([job["job_id"] for job in page], [first["job_id"], second["job_id"]])
+        redis_client.sorted_values[REFRESH_LOG_INDEX_KEY]["new"] = 4.0
+        redis_client.values[f"{REFRESH_LOG_KEY_PREFIX}new"] = json.dumps(
+            {**third, "job_id": "new"}
+        )
+
+        next_page, _ = store.list_jobs(limit=2, cursor=cursor)
+        self.assertEqual([job["job_id"] for job in next_page], [third["job_id"]])
+
+
+    def test_reconcile_stale_jobs_marks_interrupted_work_failed(self):
+        redis_client = FakeRedis()
+        store = RefreshLogStore(redis_client)
+        job = store.create_job("genshin")
+        store.update_job(
+            job["job_id"],
+            status="running",
+            heartbeat_at=(utc_now() - timedelta(hours=2)).isoformat(),
+        )
+
+        reconciled = store.reconcile_stale_jobs(stale_seconds=60)
+        self.assertEqual(reconciled, 1)
+        self.assertEqual(store.get_job(job["job_id"])["status"], "failed")
 
 
 class AdminRouteTests(unittest.TestCase):
