@@ -69,6 +69,10 @@ DB_NAME = os.getenv('DB_NAME', '')
 game_name_id_map = {
     "genshin": 1,
     "starrail": 2,
-    "zzz": 3
+    "zzz": 3,
+    "ugc": 4,
+    "genshinfull": 5,
 }
+REFRESHABLE_GAMES = frozenset({"genshin", "starrail", "zzz"})
+GENSHIN_DATA_PACKAGES = ("genshin", "ugc", "genshinfull")
 SENTRY_FULL_URL = os.getenv("SENTRY_FULL_URL", None)

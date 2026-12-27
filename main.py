@@ -41,7 +41,9 @@ from api_config import (
     API_VERSION,
     CORS_ALLOW_ORIGINS,
     DOCS_URL,
+    GENSHIN_DATA_PACKAGES,
     LANGUAGE_PAIRS,
+    REFRESHABLE_GAMES,
     SENTRY_FULL_URL,
     TOKEN,
     game_name_id_map,
@@ -52,7 +54,7 @@ from db.mysql_db import SessionLocal
 from db.schemas import TranslateRequest, TranslateResponse
 from fetcher import (
     FetchResult,
-    fetch_genshin_impact_update,
+    fetch_genshin_updates,
     fetch_starrail_update_with_metadata,
     fetch_zzz_update,
 )
@@ -103,7 +105,7 @@ _translation_cache: OrderedDict[tuple, str] = OrderedDict()
 _translation_cache_lock = RLock()
 _translation_cache_limit = int(os.getenv("TRANSLATION_CACHE_SIZE", "4096"))
 _translation_cache_generations: Dict[int, int] = {}
-_refresh_locks = {game: Lock() for game in game_name_id_map}
+_refresh_locks = {game: Lock() for game in REFRESHABLE_GAMES}
 
 
 def _translation_cache_get(key):
@@ -400,7 +402,7 @@ def _run_managed_refresh_job(game: str, job_id: str, redis_client) -> None:
             "heartbeat_at": utc_now_iso(),
             "duration_ms": round((time.perf_counter() - start_time) * 1000, 2),
         }
-        for name in ("item_count", "cache_invalidated", "error_summary"):
+        for name in ("item_count", "package_item_counts", "cache_invalidated", "error_summary"):
             if name in result:
                 fields[name] = result[name]
         if status == "succeeded" and result.get("cache_invalidated") is False:
@@ -436,7 +438,11 @@ async def admin_dashboard_redirect():
 def admin_games():
     return {
         "games": [
-            {"name": game, "id": game_id}
+            {
+                "name": game,
+                "id": game_id,
+                "refreshable": game in REFRESHABLE_GAMES,
+            }
             for game, game_id in game_name_id_map.items()
         ],
         "retention_days": positive_int_env("REFRESH_LOG_RETENTION_DAYS", 15),
@@ -449,7 +455,7 @@ def admin_start_refresh(
     background_tasks: BackgroundTasks,
     request: Request,
 ):
-    if game not in game_name_id_map:
+    if game not in REFRESHABLE_GAMES:
         raise HTTPException(status_code=404, detail="Game not supported")
 
     redis_client = _admin_redis_client(request)
@@ -867,29 +873,37 @@ def _restore_published_artifacts(
 
 
 def _publish_artifacts(game: str, artifacts: dict[str, bytes]) -> dict[str, str | None]:
-    """Publish a complete dictionary set and return rollback backups."""
-    directory = os.path.join("dict", game)
-    os.makedirs(directory, exist_ok=True)
+    """Publish one complete dictionary set and return rollback backups."""
+    return _publish_artifact_sets({game: artifacts})
+
+
+def _publish_artifact_sets(
+    artifact_sets: dict[str, dict[str, bytes]],
+) -> dict[str, str | None]:
+    """Publish several dictionary sets as one filesystem transaction."""
     transaction_id = uuid.uuid4().hex
     staged: dict[str, str] = {}
     backups: dict[str, str | None] = {}
     published: set[str] = set()
     try:
-        for name, payload in artifacts.items():
-            staged_path = os.path.join(directory, f".{transaction_id}.{name}.tmp")
-            staged[name] = staged_path
-            with open(staged_path, "wb") as stream:
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
+        for game, artifacts in artifact_sets.items():
+            directory = os.path.join("dict", game)
+            os.makedirs(directory, exist_ok=True)
+            for name, payload in artifacts.items():
+                target = os.path.join(directory, name)
+                staged_path = os.path.join(directory, f".{transaction_id}.{name}.tmp")
+                staged[target] = staged_path
+                with open(staged_path, "wb") as stream:
+                    stream.write(payload)
+                    stream.flush()
+                    os.fsync(stream.fileno())
 
-        for name in artifacts:
-            target = os.path.join(directory, name)
+        for target, staged_path in staged.items():
             backup = f"{target}.{transaction_id}.bak" if os.path.exists(target) else None
             if backup:
                 shutil.copy2(target, backup)
             backups[target] = backup
-            os.replace(staged[name], target)
+            os.replace(staged_path, target)
             published.add(target)
         return backups
     except Exception:
@@ -929,7 +943,7 @@ def refresh(
         request: Request,
         x_uigf_token: str = Header(None),
 ):
-    if game not in game_name_id_map:
+    if game not in REFRESHABLE_GAMES:
         raise HTTPException(status_code=403, detail="Game name not accepted")
     if not TOKEN:
         raise HTTPException(status_code=503, detail="Refresh token is not configured")
@@ -964,7 +978,7 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
     db = None
     backups = None
     db_committed = False
-    item_count = 0
+    package_item_counts: dict[str, int] = {}
     cache_invalidated = False
     try:
         try:
@@ -983,14 +997,25 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
         except Exception as exc:
             logger.warning("Redis refresh lock unavailable for %s: %s", game, exc)
 
-        source_metadata = None
+        source_metadata_by_game: dict[str, dict | None] = {}
         if game == "genshin":
-            localization_dict, game_id = fetch_genshin_impact_update(), 1
+            localization_sets = fetch_genshin_updates()
+            missing_packages = set(GENSHIN_DATA_PACKAGES) - set(localization_sets)
+            if missing_packages:
+                raise ValueError(
+                    "Genshin refresh did not return data for: "
+                    + ", ".join(sorted(missing_packages))
+                )
+            localization_sets = {
+                package: localization_sets[package]
+                for package in GENSHIN_DATA_PACKAGES
+            }
         elif game == "starrail":
             result: FetchResult = fetch_starrail_update_with_metadata()
-            localization_dict, source_metadata, game_id = result.localization_dict, result.source_metadata, 2
+            localization_sets = {game: result.localization_dict}
+            source_metadata_by_game[game] = result.source_metadata
         elif game == "zzz":
-            localization_dict, game_id = fetch_zzz_update(), 3
+            localization_sets = {game: fetch_zzz_update()}
         else:
             logger.error("Unsupported game: %s", game)
             return {
@@ -998,50 +1023,72 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
                 "error_summary": f"Unsupported game: {game}",
             }
 
-        if game == "zzz":
-            localization_dict = _filter_unnamed_localization(localization_dict)
-        _validate_localization_payload(localization_dict)
-        item_count = len(localization_dict)
-        logger.info("Fetched %d items for %s", len(localization_dict), game)
-        language_dicts = {
-            language: _build_language_dict(language, localization_dict)
-            for language in CORE_LANGUAGES
-        }
-        all_dict = dict(language_dicts)
-        artifacts, checksums = _build_refresh_artifacts(
-            game, language_dicts, all_dict, source_metadata
-        )
+        artifact_sets: dict[str, dict[str, bytes]] = {}
+        checksums_by_game: dict[str, dict[str, str]] = {}
+        for package, localization_dict in localization_sets.items():
+            if package == "zzz":
+                localization_dict = _filter_unnamed_localization(localization_dict)
+                localization_sets[package] = localization_dict
+            _validate_localization_payload(localization_dict)
+            package_item_counts[package] = len(localization_dict)
+            logger.info("Fetched %d items for %s", len(localization_dict), package)
+            language_dicts = {
+                language: _build_language_dict(language, localization_dict)
+                for language in CORE_LANGUAGES
+            }
+            artifacts, checksums = _build_refresh_artifacts(
+                package,
+                language_dicts,
+                dict(language_dicts),
+                source_metadata_by_game.get(package),
+            )
+            artifact_sets[package] = artifacts
+            checksums_by_game[package] = checksums
 
         db = SessionLocal()
-        backups = _publish_artifacts(game, artifacts)
-        crud.clear_game_data(db, game_id, commit=False)
-        crud.insert_localization_data(
-            db,
-            None,
-            game_id,
-            localization_dict,
-            commit=False,
-            cache=False,
-        )
+        if len(artifact_sets) == 1:
+            backups = _publish_artifacts(game, artifact_sets[game])
+        else:
+            backups = _publish_artifact_sets(artifact_sets)
+        for package, localization_dict in localization_sets.items():
+            game_id = game_name_id_map[package]
+            crud.clear_game_data(db, game_id, commit=False)
+            crud.insert_localization_data(
+                db,
+                None,
+                game_id,
+                localization_dict,
+                commit=False,
+                cache=False,
+            )
         db.commit()
         db_committed = True
 
-        # The database is now authoritative. Advance local and Redis cache
-        # generations after the complete artifact set has been published.
-        _advance_translation_cache_generation(game_id)
-        cache_invalidated = crud.invalidate_game_cache(redis_client, game_id)
-        if cache_invalidated:
-            crud.cache_localization_data(redis_client, game_id, localization_dict)
-        else:
-            logger.warning("Skipping Redis cache repopulation for %s after failed invalidation", game)
-
-        md5_dict_cache[game] = checksums
+        cache_results = []
+        for package, localization_dict in localization_sets.items():
+            game_id = game_name_id_map[package]
+            _advance_translation_cache_generation(game_id)
+            package_cache_invalidated = crud.invalidate_game_cache(redis_client, game_id)
+            if package_cache_invalidated:
+                package_cache_ready = bool(
+                    crud.cache_localization_data(redis_client, game_id, localization_dict)
+                )
+            else:
+                package_cache_ready = False
+                logger.warning(
+                    "Skipping Redis cache repopulation for game %s after failed invalidation",
+                    package,
+                )
+            cache_results.append(package_cache_ready)
+            md5_dict_cache[package] = checksums_by_game[package]
+        cache_invalidated = all(cache_results)
         _finalize_artifacts(backups)
         backups = None
         logger.info("Refresh completed for %s", game)
         return {
             "status": "succeeded",
-            "item_count": item_count,
+            "item_count": sum(package_item_counts.values()),
+            "package_item_counts": package_item_counts,
             "cache_invalidated": cache_invalidated,
         }
     except Exception:
@@ -1063,7 +1110,6 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
             except Exception:
                 logger.exception("Failed to release Redis refresh lock for %s", game)
         local_lock.release()
-
 
 # ---------- checksum --------------------------------------------------
 @app.get("/md5/{game}", tags=["checksum"])
