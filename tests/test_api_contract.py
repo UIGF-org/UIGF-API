@@ -4,6 +4,7 @@ import os
 import unittest
 from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
@@ -60,6 +61,22 @@ class ApiContractTests(unittest.TestCase):
             response = client.get("/dict/unknown/en.json")
 
         self.assertEqual(response.status_code, 403)
+
+    def test_unpublished_genshin_package_dictionary_is_not_created_lazily(self):
+        with (
+            patch("main.os.path.exists", return_value=False),
+            patch("main.SessionLocal") as session_local,
+            TestClient(app) as client,
+        ):
+            responses = {
+                game: client.get(f"/dict/{game}/en.json")
+                for game in ("genshin", "ugc", "genshinfull")
+            }
+
+        for response in responses.values():
+            self.assertEqual(response.status_code, 404)
+            self.assertIn("refresh/genshin", response.json()["detail"])
+        session_local.assert_not_called()
 
     def test_sentry_debug_is_hidden_without_debug_mode(self):
         with patch.dict(os.environ, {"DEBUG": "0"}, clear=False):
@@ -326,6 +343,117 @@ class ApiContractTests(unittest.TestCase):
             [entry.args[2] for entry in insert.call_args_list],
             [1, 4, 5],
         )
+
+    def test_genshin_refresh_does_not_commit_when_cache_invalidation_fails(self):
+        class FakeLock:
+            def acquire(self, blocking=False):
+                return True
+
+            def release(self):
+                return None
+
+        class FakeRedis:
+            def lock(self, *_args, **_kwargs):
+                return FakeLock()
+
+        class FakeDatabase:
+            def __init__(self):
+                self.commit_called = False
+
+            def rollback(self):
+                return None
+
+            def commit(self):
+                self.commit_called = True
+
+            def close(self):
+                return None
+
+        database = FakeDatabase()
+        localization_sets = {
+            "genshin": {1001: {"chs": "角色", "en": "Character"}},
+            "ugc": {2001: {"chs": "关卡", "en": "Level"}},
+            "genshinfull": {
+                1001: {"chs": "角色", "en": "Character"},
+                2001: {"chs": "关卡", "en": "Level"},
+            },
+        }
+        with (
+            patch("main.fetch_genshin_updates", return_value=localization_sets),
+            patch("main.SessionLocal", return_value=database),
+            patch("main._publish_artifact_sets", return_value={}),
+            patch("main.crud.clear_game_data"),
+            patch("main.crud.insert_localization_data"),
+            patch("main._advance_translation_cache_generation"),
+            patch("main.crud.invalidate_game_cache", return_value=False),
+            patch("main.time.sleep"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "cache invalidation failed"):
+                force_refresh_local_data("genshin", FakeRedis())
+
+        self.assertFalse(database.commit_called)
+
+def test_genshin_refresh_rolls_back_all_package_files_on_insert_failure(tmp_path, monkeypatch):
+    class FakeLock:
+        def acquire(self, blocking=False):
+            return True
+
+        def release(self):
+            return None
+
+    class FakeRedis:
+        def lock(self, *_args, **_kwargs):
+            return FakeLock()
+
+    class FakeDatabase:
+        def __init__(self):
+            self.commit_called = False
+
+        def rollback(self):
+            return None
+
+        def commit(self):
+            self.commit_called = True
+
+        def close(self):
+            return None
+
+    database = FakeDatabase()
+    localization_sets = {
+        "genshin": {1001: {"chs": "角色", "en": "Character"}},
+        "ugc": {2001: {"chs": "关卡", "en": "Level"}},
+        "genshinfull": {
+            1001: {"chs": "角色", "en": "Character"},
+            2001: {"chs": "关卡", "en": "Level"},
+        },
+    }
+    genshin_directory = tmp_path / "dict" / "genshin"
+    genshin_directory.mkdir(parents=True)
+    original_genshin_file = genshin_directory / "chs.json"
+    original_genshin_file.write_bytes(b"old-genshin")
+
+    def fail_on_ugc_insert(_db, _redis, game_id, _localization_dict, **_kwargs):
+        if game_id == 4:
+            raise RuntimeError("synthetic ugc insert failure")
+
+    monkeypatch.chdir(tmp_path)
+    with (
+        patch("main.fetch_genshin_updates", return_value=localization_sets),
+        patch("main.SessionLocal", return_value=database),
+        patch("main.crud.clear_game_data"),
+        patch("main.crud.insert_localization_data", side_effect=fail_on_ugc_insert),
+        patch("main._advance_translation_cache_generation"),
+        patch("main.crud.invalidate_game_cache", return_value=True),
+    ):
+        with pytest.raises(RuntimeError, match="synthetic ugc insert failure"):
+            force_refresh_local_data("genshin", FakeRedis())
+
+    assert not database.commit_called
+    assert original_genshin_file.read_bytes() == b"old-genshin"
+    for package in ("ugc", "genshinfull"):
+        package_directory = tmp_path / "dict" / package
+        assert package_directory.exists()
+        assert list(package_directory.iterdir()) == []
 
 
 if __name__ == "__main__":

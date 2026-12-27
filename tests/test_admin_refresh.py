@@ -285,11 +285,14 @@ class AdminRouteTests(unittest.TestCase):
             patch("main.TOKEN", "expected-token"),
             TestClient(app) as client,
         ):
-            ugc_response = client.get("/refresh/ugc")
-            full_response = client.get("/refresh/genshinfull")
+            headers = {"x-uigf-token": "expected-token"}
+            ugc_response = client.get("/refresh/ugc", headers=headers)
+            full_response = client.get("/refresh/genshinfull", headers=headers)
 
         self.assertEqual(ugc_response.status_code, 403)
         self.assertEqual(full_response.status_code, 403)
+        self.assertEqual(ugc_response.json()["detail"], "Game name not accepted")
+        self.assertEqual(full_response.json()["detail"], "Game name not accepted")
 
     def test_legacy_refresh_creates_a_log_while_preserving_response(self):
         redis_client = FakeRedis()

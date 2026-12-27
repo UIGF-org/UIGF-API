@@ -732,6 +732,12 @@ def download_language_dict_json(game: str, lang: str):
     if os.path.exists(file_path):
         return FileResponse(path=file_path, filename=f"{lang}.json", media_type="application/json")
 
+    if game in GENSHIN_DATA_PACKAGES:
+        raise HTTPException(
+            status_code=404,
+            detail="Genshin dictionary package has not been published; run /refresh/genshin",
+        )
+
     if lang in ACCEPTED_LANGUAGES:
         db = SessionLocal()
         try:
@@ -752,6 +758,8 @@ def make_language_dict_json(lang: str, game: str, db: Session) -> bool:
         return False
 
     rows = db.query(models.I18nDict.item_id, col_attr).filter_by(game_id=game_id).all()
+    if game in GENSHIN_DATA_PACKAGES and not rows:
+        return False
     directory = os.path.join("dict", game)
     os.makedirs(directory, exist_ok=True)
     lang_dict = _build_language_dict(lang, {
@@ -828,6 +836,27 @@ def _filter_unnamed_localization(localization_dict: dict) -> dict:
         for item_id, translations in localization_dict.items()
         if any(translations.get(language, "") for language in CORE_LANGUAGES)
     }
+
+
+def _retry_cache_operation(operation, *, game_id: int, action: str, attempts: int = 3) -> bool:
+    """Retry a Redis cache operation before treating it as unavailable."""
+    for attempt in range(attempts):
+        try:
+            if operation():
+                return True
+        except Exception as exc:
+            logger.warning(
+                "Redis %s failed for game %s on attempt %d/%d: %s",
+                action,
+                game_id,
+                attempt + 1,
+                attempts,
+                exc,
+            )
+        if attempt + 1 < attempts:
+            time.sleep(0.2 * (2**attempt))
+    logger.error("Redis %s failed for game %s after %d attempts", action, game_id, attempts)
+    return False
 
 
 def _build_refresh_artifacts(
@@ -1061,22 +1090,36 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
                 commit=False,
                 cache=False,
             )
+
+        # Advance every Redis namespace before committing the replacement rows.
+        # If one namespace cannot be invalidated, abort before the database can
+        # expose new rows while another worker still reads an old namespace.
+        for package in localization_sets:
+            game_id = game_name_id_map[package]
+            _advance_translation_cache_generation(game_id)
+            if not _retry_cache_operation(
+                lambda game_id=game_id: crud.invalidate_game_cache(redis_client, game_id),
+                game_id=game_id,
+                action="invalidation",
+            ):
+                raise RuntimeError(f"Redis cache invalidation failed for game {package}")
+
         db.commit()
         db_committed = True
 
         cache_results = []
         for package, localization_dict in localization_sets.items():
             game_id = game_name_id_map[package]
-            _advance_translation_cache_generation(game_id)
-            package_cache_invalidated = crud.invalidate_game_cache(redis_client, game_id)
-            if package_cache_invalidated:
-                package_cache_ready = bool(
-                    crud.cache_localization_data(redis_client, game_id, localization_dict)
-                )
-            else:
-                package_cache_ready = False
+            package_cache_ready = _retry_cache_operation(
+                lambda game_id=game_id, localization_dict=localization_dict: crud.cache_localization_data(
+                    redis_client, game_id, localization_dict
+                ),
+                game_id=game_id,
+                action="population",
+            )
+            if not package_cache_ready:
                 logger.warning(
-                    "Skipping Redis cache repopulation for game %s after failed invalidation",
+                    "Redis cache population remains incomplete for game %s after refresh",
                     package,
                 )
             cache_results.append(package_cache_ready)

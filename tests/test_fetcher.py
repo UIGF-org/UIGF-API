@@ -52,7 +52,12 @@ def _make_metadata_zip() -> zipfile.ZipFile:
     return zipfile.ZipFile(archive)
 
 
-def _make_metadata_zip_bytes(*, include_conflicting_item: bool = False) -> bytes:
+def _make_metadata_zip_bytes(
+    *,
+    include_conflicting_item: bool = False,
+    same_name_overlap: bool = False,
+    cross_language_overlap: bool = False,
+) -> bytes:
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as zf:
         zf.writestr(
@@ -60,20 +65,35 @@ def _make_metadata_zip_bytes(*, include_conflicting_item: bool = False) -> bytes
             json.dumps({"Avatar/10000001": {}}),
         )
         weapon_items = [{"Id": 11501, "Name": "测试武器"}]
-        if include_conflicting_item:
-            weapon_items.append({"Id": 250001, "Name": "冲突武器"})
+        if include_conflicting_item or same_name_overlap or cross_language_overlap:
+            weapon_items.append(
+                {
+                    "Id": 250001,
+                    "Name": "强曜片形" if same_name_overlap else "冲突武器",
+                }
+            )
         zf.writestr(
             f"{ZIP_PREFIX}/Genshin/CHS/Weapon.json",
             json.dumps(weapon_items),
         )
+        chs_ugc_items = [] if cross_language_overlap else [{"Id": 250001, "Name": "强曜片形"}]
         zf.writestr(
             f"{ZIP_PREFIX}/Genshin/CHS/BeyondItem.json",
-            json.dumps([{"Id": 250001, "Name": "强曜片形"}]),
+            json.dumps(chs_ugc_items),
         )
         zf.writestr(
             f"{ZIP_PREFIX}/Genshin/CHS/Avatar/10000001.json",
             json.dumps({"Id": 10000001, "Name": "测试角色"}),
         )
+        if cross_language_overlap:
+            zf.writestr(
+                f"{ZIP_PREFIX}/Genshin/EN/Weapon.json",
+                json.dumps([]),
+            )
+            zf.writestr(
+                f"{ZIP_PREFIX}/Genshin/EN/BeyondItem.json",
+                json.dumps([{"Id": 250001, "Name": "Cross language UGC"}]),
+            )
     return archive.getvalue()
 
 
@@ -185,7 +205,63 @@ class FetcherTests(unittest.TestCase):
             patch.object(fetcher, "SNAP_METADATA_LANGS", ["CHS"]),
             patch.object(fetcher.httpx, "Client", FakeClient),
         ):
-            with self.assertRaisesRegex(SourceDataError, "Conflicting names for item ID 250001"):
+            with self.assertRaisesRegex(SourceDataError, "present in both"):
+                fetch_genshin_updates()
+
+    def test_genshin_updates_reject_same_name_package_overlap(self):
+        class FakeResponse:
+            content = _make_metadata_zip_bytes(same_name_overlap=True)
+
+            def raise_for_status(self):
+                return None
+
+        class FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, url):
+                return FakeResponse()
+
+        with (
+            patch.object(fetcher, "GITHUB_TOKEN", "test-token"),
+            patch.object(fetcher, "SNAP_METADATA_LANGS", ["CHS"]),
+            patch.object(fetcher.httpx, "Client", FakeClient),
+        ):
+            with self.assertRaisesRegex(SourceDataError, "present in both"):
+                fetch_genshin_updates()
+
+    def test_genshin_updates_reject_cross_language_package_overlap(self):
+        class FakeResponse:
+            content = _make_metadata_zip_bytes(cross_language_overlap=True)
+
+            def raise_for_status(self):
+                return None
+
+        class FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, url):
+                return FakeResponse()
+
+        with (
+            patch.object(fetcher, "GITHUB_TOKEN", "test-token"),
+            patch.object(fetcher, "SNAP_METADATA_LANGS", ["CHS", "EN"]),
+            patch.object(fetcher.httpx, "Client", FakeClient),
+        ):
+            with self.assertRaisesRegex(SourceDataError, "present in both"):
                 fetch_genshin_updates()
 
     def test_starrail_config_validation_requires_ids_and_hashes(self):

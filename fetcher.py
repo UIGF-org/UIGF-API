@@ -313,8 +313,11 @@ def fetch_genshin_updates() -> dict[str, dict[int, dict[str, str]]]:
         logger.info(f"Found {len(avatar_ids)} avatar IDs from Meta.json")
         
         # Process each language. Base Genshin contains weapons and avatars,
-        # while UGC contains BeyondItem entries. The combined package checks
-        # for conflicting item IDs before merging the two sets.
+        # while UGC contains BeyondItem entries. Ownership is tracked across
+        # every language before the combined package is built so that an ID
+        # cannot silently move between packages when one translation is absent.
+        base_item_ids: set[int] = set()
+        ugc_item_ids: set[int] = set()
         for lang in SNAP_METADATA_LANGS:
             base_items = _collect_genshin_language_items(
                 zf,
@@ -330,6 +333,16 @@ def fetch_genshin_updates() -> dict[str, dict[int, dict[str, str]]]:
                 item_files=SNAP_METADATA_UGC_ITEM_FILES,
                 include_avatars=False,
             )
+            overlapping_item_ids = (base_item_ids | set(base_items)) & (
+                ugc_item_ids | set(ugc_items)
+            )
+            if overlapping_item_ids:
+                raise SourceDataError(
+                    "Item IDs are present in both Genshin and UGC packages: "
+                    + ", ".join(str(item_id) for item_id in sorted(overlapping_item_ids))
+                )
+            base_item_ids.update(base_items)
+            ugc_item_ids.update(ugc_items)
             full_items = dict(base_items)
             _merge_named_items(full_items, ugc_items, source_name=f"{lang} UGC package")
             language_items[lang] = {

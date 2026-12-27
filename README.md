@@ -40,6 +40,7 @@ The translation, identify, dictionary, and checksum endpoints accept these Gensh
 The existing `game_id` values for `genshin`, `starrail`, and `zzz` remain unchanged. `ugc` and `genshinfull` are read-only package IDs. Use `/refresh/genshin` to fetch the source ZIP once and update all three Genshin packages together. The refresh endpoint does not accept `ugc` or `genshinfull` as independent refresh targets.
 
 After deploying the package split, run one controlled `/refresh/genshin` request. This rebuilds the existing `game_id=1` and `dict/genshin` data without UGC entries, then creates the `ugc` and `genshinfull` database partitions and dictionary directories.
+Before that refresh, package dictionary requests return `404` instead of creating empty dictionary files.
 
 ## Live Version
 UIGF-API is currently running on [https://api.uigf.org](https://api.uigf.org) and accelerated by [Cloudflare](https://www.cloudflare.com/)
