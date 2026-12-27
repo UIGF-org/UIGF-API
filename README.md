@@ -12,6 +12,8 @@ Translation API for UIGF-Org, to provide fundamental i18n data for software usin
 
 ## Operations
 
+- The public homepage is available at `/`. It shows the current item counts and successful publication times for the `genshin`, `ugc`, `starrail`, and `zzz` packages, and includes common API examples.
+- `GET /stats` returns the shared package statistics used by the public homepage and the maintenance dashboard. Packages without historical metadata return a null `updated_at` until their next successful refresh.
 - The liveness endpoint is `GET /healthz`.
 - A refresh requires the `x-uigf-token` header and runs in the existing background task flow.
 - The maintenance dashboard is available at `/admin/` when the service is placed behind Cloudflare Zero Trust. It provides refresh controls for Genshin, Star Rail, and Zenless Zone Zero, plus filtered refresh logs. The Genshin refresh updates the two persisted Genshin packages in one job.

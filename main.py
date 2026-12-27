@@ -28,11 +28,11 @@ from fastapi import (
     Request,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sentry_sdk.integrations.fastapi import FastApiIntegration
 from sentry_sdk.integrations.starlette import StarletteIntegration
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from admin_refresh import RefreshLogStore, utc_now_iso, positive_int_env
@@ -237,6 +237,60 @@ def get_db() -> Generator[Session, None, None]:
 # FASTAPI APP
 # ---------------------------------------------------------------------
 ADMIN_STATIC_DIR = Path(__file__).resolve().parent / "admin"
+PUBLIC_STATIC_DIR = Path(__file__).resolve().parent / "public"
+
+PUBLIC_GAME_LABELS = {
+    "genshin": "原神",
+    "ugc": "千星奇遇",
+    "starrail": "崩坏：星穹铁道",
+    "zzz": "绝区零",
+}
+PUBLIC_GAME_NAMES = tuple(PUBLIC_GAME_LABELS)
+
+
+def _dictionary_metadata_path(game: str) -> Path:
+    return Path("dict") / game / "metadata.json"
+
+
+def _read_dictionary_metadata(game: str) -> dict | None:
+    """Read validated publish metadata for one persisted dictionary package."""
+    path = _dictionary_metadata_path(game)
+    try:
+        with path.open("r", encoding="utf-8") as stream:
+            payload = json.load(stream)
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        logger.warning("Unable to read dictionary metadata for %s: %s", game, exc)
+        return None
+
+    if not isinstance(payload, dict):
+        logger.warning("Ignoring malformed dictionary metadata for %s", game)
+        return None
+    item_count = payload.get("item_count")
+    updated_at = payload.get("updated_at")
+    if isinstance(item_count, bool) or not isinstance(item_count, int) or item_count < 0:
+        logger.warning("Ignoring invalid item_count in dictionary metadata for %s", game)
+        return None
+    if updated_at is not None and not isinstance(updated_at, str):
+        logger.warning("Ignoring invalid updated_at in dictionary metadata for %s", game)
+        return None
+    return {"item_count": item_count, "updated_at": updated_at}
+
+
+def _database_item_counts(db: Session, games: tuple[str, ...]) -> dict[str, int]:
+    game_ids = [game_name_id_map[game] for game in games]
+    rows = (
+        db.query(models.I18nDict.game_id, func.count(models.I18nDict.item_id))
+        .filter(models.I18nDict.game_id.in_(game_ids))
+        .group_by(models.I18nDict.game_id)
+        .all()
+    )
+    counts_by_id = {game_id: int(count) for game_id, count in rows}
+    return {
+        game: counts_by_id.get(game_name_id_map[game], 0)
+        for game in games
+    }
 
 
 async def _refresh_log_cleanup_loop(fastapi_app: FastAPI) -> None:
@@ -316,15 +370,74 @@ app.add_middleware(
 # ---------------------------------------------------------------------
 # ROUTES
 # ---------------------------------------------------------------------
-@app.get("/", response_class=RedirectResponse, status_code=302)
+@app.get("/", response_class=HTMLResponse, include_in_schema=False)
 async def root():
-    return "api/v1/docs"
+    homepage = PUBLIC_STATIC_DIR / "index.html"
+    if not homepage.is_file():
+        raise HTTPException(status_code=503, detail="Homepage is unavailable")
+    try:
+        content = homepage.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="Homepage is unavailable") from exc
+    return HTMLResponse(content=content.replace("/api/v1/docs", DOCS_URL))
 
 
 @app.get("/healthz", tags=["system"])
 def healthz():
     """Liveness endpoint used by the container health check."""
     return {"status": "ok"}
+
+
+@app.get("/stats", tags=["system"])
+def public_stats():
+    """Return counts and publish timestamps for the public dictionary packages."""
+    metadata_by_game = {
+        game: _read_dictionary_metadata(game)
+        for game in PUBLIC_GAME_NAMES
+    }
+    missing_games = tuple(
+        game for game, metadata in metadata_by_game.items() if metadata is None
+    )
+    database_counts: dict[str, int] = {}
+    database_fallback_failed = False
+    if missing_games:
+        db = None
+        try:
+            db = SessionLocal()
+            database_counts = _database_item_counts(db, missing_games)
+        except Exception as exc:
+            logger.exception("Failed to read dictionary counts")
+            database_fallback_failed = True
+            if all(metadata is None for metadata in metadata_by_game.values()):
+                raise HTTPException(
+                    status_code=503,
+                    detail="Dictionary statistics are unavailable",
+                ) from exc
+        finally:
+            if db is not None:
+                db.close()
+
+    games = []
+    for game in PUBLIC_GAME_NAMES:
+        metadata = metadata_by_game[game]
+        games.append(
+            {
+                "name": game,
+                "label": PUBLIC_GAME_LABELS[game],
+                "item_count": (
+                    metadata["item_count"]
+                    if metadata is not None
+                    else (
+                        None
+                        if database_fallback_failed
+                        else database_counts.get(game, 0)
+                    )
+                ),
+                "updated_at": metadata.get("updated_at") if metadata else None,
+                "dictionary_url": f"/dict/{game}/all.json",
+            }
+        )
+    return {"games": games, "docs_url": DOCS_URL}
 
 
 # ---------- maintenance dashboard -----------------------------------
@@ -913,6 +1026,8 @@ def _build_refresh_artifacts(
     language_dicts: dict[str, dict],
     all_dict: dict[str, dict],
     source_metadata: dict | None = None,
+    item_count: int | None = None,
+    updated_at: str | None = None,
 ) -> tuple[dict[str, bytes], dict[str, str]]:
     """Build every refresh file in memory before replacing any live file."""
     payloads = {
@@ -927,6 +1042,13 @@ def _build_refresh_artifacts(
     artifacts["md5.json"] = _json_bytes(checksums)
     if source_metadata is not None:
         artifacts["source.json"] = _json_bytes(source_metadata)
+    if item_count is not None:
+        artifacts["metadata.json"] = _json_bytes(
+            {
+                "item_count": item_count,
+                "updated_at": updated_at or utc_now_iso(),
+            }
+        )
     return artifacts, checksums
 
 
@@ -1188,6 +1310,16 @@ def force_refresh_local_data(game: str, redis_client: redis.Redis):
             )
             checksums_by_game["genshinfull"] = virtual_checksums
 
+        # Capture the publication timestamp immediately before the atomic artifact swap.
+        publish_timestamp = utc_now_iso()
+        for package, artifacts in artifact_sets.items():
+            artifacts["metadata.json"] = _json_bytes(
+                {
+                    "item_count": package_item_counts[package],
+                    "updated_at": publish_timestamp,
+                }
+            )
+
         db = SessionLocal()
         if len(artifact_sets) == 1 and not legacy_packages_to_remove:
             backups = _publish_artifacts(game, artifact_sets[game])
@@ -1372,6 +1504,13 @@ if ADMIN_STATIC_DIR.is_dir():
         "/admin",
         StaticFiles(directory=str(ADMIN_STATIC_DIR), html=True),
         name="admin-dashboard",
+    )
+
+if PUBLIC_STATIC_DIR.is_dir():
+    app.mount(
+        "/public",
+        StaticFiles(directory=str(PUBLIC_STATIC_DIR)),
+        name="public-assets",
     )
 
 
