@@ -124,7 +124,7 @@ class RefreshLogStore:
         maximum = f"({cursor_score}" if cursor_score is not None else (
             end_timestamp if end_timestamp is not None else "+inf"
         )
-        page_size = max(limit * 4, 50)
+        page_size = max(limit, 1)
         offset = 0
         items: list[dict[str, Any]] = []
 
