@@ -28,7 +28,7 @@ from fastapi import (
     Request,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sentry_sdk.integrations.fastapi import FastApiIntegration
 from sentry_sdk.integrations.starlette import StarletteIntegration
@@ -370,12 +370,16 @@ app.add_middleware(
 # ---------------------------------------------------------------------
 # ROUTES
 # ---------------------------------------------------------------------
-@app.get("/", response_class=FileResponse, include_in_schema=False)
+@app.get("/", response_class=HTMLResponse, include_in_schema=False)
 async def root():
     homepage = PUBLIC_STATIC_DIR / "index.html"
     if not homepage.is_file():
         raise HTTPException(status_code=503, detail="Homepage is unavailable")
-    return FileResponse(path=homepage, media_type="text/html")
+    try:
+        content = homepage.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="Homepage is unavailable") from exc
+    return HTMLResponse(content=content.replace("/api/v1/docs", DOCS_URL))
 
 
 @app.get("/healthz", tags=["system"])

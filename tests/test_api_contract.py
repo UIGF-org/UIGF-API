@@ -60,12 +60,14 @@ class ApiContractTests(unittest.TestCase):
         self.assertEqual(response.json(), {"status": "ok"})
 
     def test_root_serves_public_homepage(self):
-        with TestClient(app) as client:
+        with patch("main.DOCS_URL", "/custom/docs"), TestClient(app) as client:
             response = client.get("/", follow_redirects=False)
 
         self.assertEqual(response.status_code, 200)
         self.assertIn("text/html", response.headers["content-type"])
         self.assertIn("数据收录", response.text)
+        self.assertIn('href="/custom/docs"', response.text)
+        self.assertNotIn('href="/api/v1/docs"', response.text)
 
     def test_stats_uses_metadata_and_database_fallback(self):
         engine = create_engine(
