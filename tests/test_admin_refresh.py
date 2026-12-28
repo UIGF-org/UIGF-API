@@ -111,34 +111,26 @@ class RefreshLogStoreTests(unittest.TestCase):
     def test_cursor_retains_short_final_batch_after_filtered_limit(self):
         redis_client = FakeRedis()
         store = RefreshLogStore(redis_client)
-        jobs = [
-            store.create_job("genshin"),
-            store.create_job("starrail"),
-            store.create_job("starrail"),
-            store.create_job("genshin"),
-            store.create_job("genshin"),
-        ]
+        jobs = [store.create_job("starrail") for _ in range(52)]
+        for index in (0, 50, 51):
+            store.update_job(jobs[index]["job_id"], game="genshin")
         redis_client.sorted_values[REFRESH_LOG_INDEX_KEY] = {
-            jobs[0]["job_id"]: 5.0,
-            jobs[1]["job_id"]: 4.0,
-            jobs[2]["job_id"]: 3.0,
-            jobs[3]["job_id"]: 2.0,
-            jobs[4]["job_id"]: 1.0,
+            job["job_id"]: float(52 - index)
+            for index, job in enumerate(jobs)
         }
-        for job, game in zip(jobs, ("genshin", "starrail", "starrail", "genshin", "genshin")):
-            store.update_job(job["job_id"], game=game)
 
-        first_page, cursor = store.list_jobs(game="genshin", limit=1)
+        first_page, cursor = store.list_jobs(game="genshin", limit=2)
         second_page, next_cursor = store.list_jobs(
-            game="genshin", limit=1, cursor=cursor
-        )
-        third_page, _ = store.list_jobs(
-            game="genshin", limit=1, cursor=next_cursor
+            game="genshin", limit=2, cursor=cursor
         )
 
-        self.assertEqual(first_page[0]["job_id"], jobs[0]["job_id"])
-        self.assertEqual(second_page[0]["job_id"], jobs[3]["job_id"])
-        self.assertEqual(third_page[0]["job_id"], jobs[4]["job_id"])
+        self.assertEqual(
+            [job["job_id"] for job in first_page],
+            [jobs[0]["job_id"], jobs[50]["job_id"]],
+        )
+        self.assertIsNotNone(cursor)
+        self.assertEqual([job["job_id"] for job in second_page], [jobs[51]["job_id"]])
+        self.assertIsNone(next_cursor)
 
 
     def test_cursor_retains_equal_score_jobs_and_end_bound(self):
